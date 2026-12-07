@@ -31,6 +31,9 @@ type Config struct {
 	Records map[DomainLookup][]Records
 	Domain  map[string]Domain
 	Mu      sync.RWMutex
+
+	// floors holds the protected zones and the lowest version each may serve.
+	floors map[string]ZoneVersion
 }
 
 type ConfigArr struct {
@@ -48,7 +51,10 @@ type Domain struct {
 	// ETag is the source object's content hash, when the zone came from S3. It is
 	// the change signal the reload poll compares: unlike Modified it does not
 	// depend on clock precision or on the object being rewritten with same bytes.
-	ETag      string
+	ETag string
+	// Fence is the writer's version number for the zone, one above the version
+	// it replaced. Zero when the writer does not fence its writes.
+	Fence     uint64 `toml:"fence,omitempty"`
 	Verified  bool
 	Active    bool
 	OwnerID   uint32
@@ -574,22 +580,27 @@ func (t *Config) AddZone(myconfig ConfigArr) {
 	defer t.Mu.Unlock()
 
 	zoneKey := CanonicalZone(myconfig.Domain.Domain)
+	if _, guarded := t.floors[zoneKey]; guarded {
+		if t.admitLocked(zoneKey, myconfig.Domain) {
+			t.replaceLocked(zoneKey, myconfig)
+		}
+		return
+	}
 	t.insertZoneRecords(zoneKey, &myconfig)
 	t.Domain[zoneKey] = myconfig.Domain
 
 	slog.Info("added zone to local DNS DB", "domain", myconfig.Domain.Domain)
 }
 
-// ReplaceZone atomically swaps a single zone's records and metadata in the live
-// store, leaving every other zone untouched. This is the per-zone reload path:
-// applying one changed zone must not rebuild the whole database (which may hold
-// many thousands of zones).
+// ReplaceZone atomically swaps one zone's records and metadata, leaving every
+// other zone untouched, so a per-zone reload never rebuilds the whole database.
+// A protected zone takes only a candidate its guard admits.
 func (t *Config) ReplaceZone(myconfig ConfigArr) {
-	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	_, _ = t.InstallZone(myconfig)
+}
 
-	zoneKey := CanonicalZone(myconfig.Domain.Domain)
-
+// replaceLocked swaps zoneKey for myconfig. The caller holds the write lock.
+func (t *Config) replaceLocked(zoneKey string, myconfig ConfigArr) {
 	// Drop the previous incarnation of this zone, if present.
 	if old, ok := t.Domain[zoneKey]; ok {
 		t.dropZoneRecords(zoneKey, old.RecordRef)
@@ -602,12 +613,13 @@ func (t *Config) ReplaceZone(myconfig ConfigArr) {
 	slog.Info("replaced zone in local DNS DB", "domain", myconfig.Domain.Domain, "records", len(myconfig.Records))
 }
 
+// DeleteZone stops serving domain. A protected zone is kept.
 func (t *Config) DeleteZone(domain string) {
-	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	_, _ = t.RemoveZone(domain)
+}
 
-	zoneKey := CanonicalZone(domain)
-
+// deleteLocked removes zoneKey. The caller holds the write lock.
+func (t *Config) deleteLocked(zoneKey string) {
 	record, ok := t.Domain[zoneKey]
 	if !ok {
 		return
@@ -616,7 +628,7 @@ func (t *Config) DeleteZone(domain string) {
 	t.dropZoneRecords(zoneKey, record.RecordRef)
 	delete(t.Domain, zoneKey)
 
-	slog.Info("DeleteZone: removed zone from local DNS DB", "domain", domain)
+	slog.Info("DeleteZone: removed zone from local DNS DB", "domain", zoneKey)
 }
 
 // insertZoneRecords indexes a zone's records, tagged as the zone's own. The

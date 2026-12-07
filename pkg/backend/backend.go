@@ -131,6 +131,14 @@ func (h *Handler) serve(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) *
 		msg.Extra = append(msg.Extra, ednsOpt)
 	}
 
+	// A protected zone with no acceptable version loaded is not answered from
+	// an older copy, a parent zone or an upstream resolver.
+	if h.Conf.Held(lookupName) {
+		slog.Debug("protected zone not loaded", "domain", domain)
+		msg.SetRcode(r, dns.RcodeServerFailure)
+		return &msg
+	}
+
 	// Check if we are authoritative for this domain
 	zone, isAuth := h.Conf.FindZone(lookupName)
 

@@ -113,12 +113,15 @@ func (s *Server) Reload() error {
 		return fmt.Errorf("reload zones: %w", err)
 	}
 
-	s.zoneDB.Mu.Lock()
-	s.zoneDB.Records = fresh.Records
-	s.zoneDB.Domain = fresh.Domain
-	s.zoneDB.Mu.Unlock()
+	s.zoneDB.ReplaceAll(fresh)
 
 	return nil
+}
+
+// Protect guards zone with floor; see config.Config.Protect. Called before
+// Start, the startup load already applies the floor.
+func (s *Server) Protect(zone string, floor config.ZoneVersion) error {
+	return s.zoneDB.Protect(zone, floor)
 }
 
 // ReloadZone re-reads a single zone from the configured source and atomically
@@ -135,26 +138,37 @@ func (s *Server) ReloadZone(zone string) error {
 // now being served: the source object's ETag, or "" for a zone read from disk.
 // A caller that wrote the zone compares it with its own write's ETag.
 func (s *Server) ReloadZoneVersion(zone string) (string, error) {
+	v, err := s.ReloadZoneServed(zone)
+	return v.ETag, err
+}
+
+// ReloadZoneServed reloads zone as ReloadZone does and returns the fence and
+// ETag served after the call, also when it fails. For a protected zone a
+// refused candidate or a missing object returns config.ErrZoneRefused.
+func (s *Server) ReloadZoneServed(zone string) (config.ZoneVersion, error) {
 	// Canonicalised because this becomes an S3 object key, and S3 keys are
 	// case-sensitive: a control-plane call naming the zone in any other case
 	// would miss the object and report a reload that never happened.
 	zone = config.CanonicalZone(strings.TrimSpace(zone))
 	if zone == "" || zone == "." {
-		return "", errors.New("reload zone: empty zone name")
+		return config.ZoneVersion{}, errors.New("reload zone: empty zone name")
 	}
 	path := s.cfg.ZoneSource() + "/" + zone + ".toml"
 	fresh, err := config.ReadZone(path, time.Now(), s.cfg.S3Pointer())
 	if errors.Is(err, config.ErrZoneNotFound) {
 		// A deleted object is withdrawn now rather than at the next poll, and
 		// the empty version tells the caller nothing is served.
-		s.zoneDB.DeleteZone(zone)
-		return "", nil
+		v, err := s.zoneDB.RemoveZone(zone)
+		if err != nil {
+			return v, fmt.Errorf("reload zone %s: %w: %w", zone, config.ErrZoneNotFound, err)
+		}
+		return v, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("reload zone %s: %w", zone, err)
+		served, _ := s.zoneDB.Served(zone)
+		return served, fmt.Errorf("reload zone %s: %w", zone, err)
 	}
-	s.zoneDB.ReplaceZone(fresh)
-	return fresh.Domain.ETag, nil
+	return s.zoneDB.InstallZone(fresh)
 }
 
 // Shutdown stops the sync loop and all listeners.
