@@ -270,11 +270,54 @@ func withBody(t *testing.T, body string) *S3Config {
 func TestProtect_HeldStopsAtACloserZone(t *testing.T) {
 	db := newConfigDB()
 	require.NoError(t, db.Protect(apex, ZoneVersion{Fence: 1}))
-	loadZone(db, BaseZoneSeed{Domain: "sub." + apex})
+	loadZone(db, BaseZoneSeed{Domain: "sub." + apex, Nameservers: []NameserverSeed{{Host: "ns1", IP: "10.0.0.3"}}})
 	loadZone(db, BaseZoneSeed{Domain: "test"})
 	assert.False(t, db.Held("www.sub."+apex+"."))
 	assert.True(t, db.Held("www."+apex+"."), "a loaded parent zone does not answer for the held apex")
 	assert.False(t, db.Held("www.test."))
+
+	zone, auth, held := db.Resolve("www.sub." + apex + ".")
+	assert.Equal(t, []any{"sub." + apex, true, false}, []any{zone, auth, held})
+	zone, auth, held = db.Resolve("www." + apex + ".")
+	assert.Equal(t, []any{"", false, true}, []any{zone, auth, held})
+	assert.Len(t, db.Glue("ns1.sub."+apex+".", TypeA, ClassIN), 1, "the closer zone gives its own glue")
+}
+
+// Hold refuses every version until Protect supplies a floor, and keeps a floor
+// that was already known.
+func TestHold_UntilTheFloorIsKnown(t *testing.T) {
+	v2, v3 := apexBody(2, "10.9.0.2"), apexBody(3, "")
+	st, cfg := newStore(t, map[string]string{apex + ".toml": v3})
+	db := newConfigDB()
+	_, err := reload(t, db, cfg)
+	require.NoError(t, err)
+
+	require.NoError(t, db.Hold(apex))
+	_, ok := db.Served(apex)
+	assert.False(t, ok, "Hold stops serving the zone")
+	assert.True(t, db.Held("web."+apex+"."))
+	for _, body := range []string{v2, v3} {
+		st.put(apex+".toml", body)
+		_, err = reload(t, db, cfg)
+		require.ErrorIs(t, err, ErrZoneRefused)
+		_, err = db.RemoveZone(apex)
+		require.ErrorIs(t, err, ErrZoneRefused)
+	}
+
+	require.NoError(t, db.Protect(apex, ZoneVersion{Fence: 3, ETag: etagOf(v3)}))
+	require.NoError(t, db.Hold(apex))
+	require.NoError(t, db.Protect(apex, ZoneVersion{Fence: 2, ETag: etagOf(v2)}), "a lower floor is ignored")
+	st.put(apex+".toml", v2)
+	_, err = reload(t, db, cfg)
+	require.ErrorIs(t, err, ErrZoneRefused, "the known floor survives Hold")
+	st.put(apex+".toml", v3)
+	served, err := reload(t, db, cfg)
+	require.NoError(t, err)
+	assert.Equal(t, ZoneVersion{Fence: 3, ETag: etagOf(v3)}, served)
+	assert.False(t, db.Held("web."+apex+"."))
+
+	require.NoError(t, db.Hold("other.test"))
+	require.NoError(t, db.Protect("other.test", ZoneVersion{ETag: "first"}), "a hold alone sets no floor to conflict with")
 }
 
 // With no protected zone, the zone database behaves as before: any version

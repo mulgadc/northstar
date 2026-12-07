@@ -124,6 +124,13 @@ func (s *Server) Protect(zone string, floor config.ZoneVersion) error {
 	return s.zoneDB.Protect(zone, floor)
 }
 
+// Hold stops serving zone until Protect supplies its floor; see
+// config.Config.Hold. Called before Start, the startup load serves nothing for
+// the zone.
+func (s *Server) Hold(zone string) error {
+	return s.zoneDB.Hold(zone)
+}
+
 // ReloadZone re-reads a single zone from the configured source and atomically
 // swaps just that zone in the live database, leaving all other zones untouched.
 // This is the control-plane fast-path: a record change is served immediately
@@ -143,8 +150,8 @@ func (s *Server) ReloadZoneVersion(zone string) (string, error) {
 }
 
 // ReloadZoneServed reloads zone as ReloadZone does and returns the fence and
-// ETag served after the call, also when it fails. For a protected zone a
-// refused candidate or a missing object returns config.ErrZoneRefused.
+// ETag served after the call, also when it fails. A body naming another zone
+// is an error; for a protected zone a refusal returns config.ErrZoneRefused.
 func (s *Server) ReloadZoneServed(zone string) (config.ZoneVersion, error) {
 	// Canonicalised because this becomes an S3 object key, and S3 keys are
 	// case-sensitive: a control-plane call naming the zone in any other case
@@ -163,6 +170,9 @@ func (s *Server) ReloadZoneServed(zone string) (config.ZoneVersion, error) {
 			return v, fmt.Errorf("reload zone %s: %w: %w", zone, config.ErrZoneNotFound, err)
 		}
 		return v, nil
+	}
+	if err == nil {
+		err = config.CheckZoneFile(path, fresh.Domain.Domain)
 	}
 	if err != nil {
 		served, _ := s.zoneDB.Served(zone)

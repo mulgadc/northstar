@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 )
 
@@ -33,42 +34,86 @@ func (v ZoneVersion) below(floor ZoneVersion) bool {
 	return v.Fence < floor.Fence || (v.Fence == floor.Fence && v.ETag != floor.ETag)
 }
 
-// Protect guards zone: from now on a version below floor, below the version
-// served or at the served fence with another ETag is never installed, and the
-// zone is never removed. A served version below floor stops being served, and
-// queries under the zone fail until an acceptable version is installed.
-// The floor only rises; a lower floor is ignored, and another ETag at the
-// current floor fence is an error.
+// zoneGuard is the state of one protected zone: the lowest version it may
+// serve, and whether it is held until a known floor is supplied.
+type zoneGuard struct {
+	floor ZoneVersion
+	held  bool
+}
+
+// Protect guards zone with a known floor: from now on a version below floor,
+// below the version served or at the served fence with another ETag is never
+// installed, and the zone is never removed. A served version below floor stops
+// being served, and queries under the zone fail until an acceptable version is
+// installed. The floor only rises; a lower floor is ignored, and another ETag
+// at the current floor fence is an error. Protect ends a Hold.
 func (t *Config) Protect(zone string, floor ZoneVersion) error {
-	zoneKey := CanonicalZone(strings.TrimSpace(zone))
-	if zoneKey == "" || zoneKey == "." {
-		return errors.New("protect zone: empty zone name")
+	zoneKey, err := guardKey(zone)
+	if err != nil {
+		return err
 	}
 	floor.ETag = normaliseETag(floor.ETag)
 
 	t.Mu.Lock()
 	defer t.Mu.Unlock()
 
-	if t.floors == nil {
-		t.floors = make(map[string]ZoneVersion)
-	}
-	if cur, ok := t.floors[zoneKey]; ok {
-		if cur.Fence == floor.Fence && cur.ETag != floor.ETag {
-			return fmt.Errorf("protect zone %s: %v conflicts with floor %v", zoneKey, floor, cur)
+	if cur, ok := t.guards[zoneKey]; ok {
+		if cur.floor != (ZoneVersion{}) && cur.floor.Fence == floor.Fence && cur.floor.ETag != floor.ETag {
+			return fmt.Errorf("protect zone %s: %v conflicts with floor %v", zoneKey, floor, cur.floor)
 		}
-		if floor.Fence <= cur.Fence {
-			floor = cur
+		if floor.Fence <= cur.floor.Fence {
+			floor = cur.floor
 		}
 	}
-	t.floors[zoneKey] = floor
-
+	t.setGuardLocked(zoneKey, zoneGuard{floor: floor})
 	if served, ok := t.Domain[zoneKey]; ok && versionOf(served).below(floor) {
-		t.dropZoneRecords(zoneKey, served.RecordRef)
-		delete(t.Domain, zoneKey)
-		slog.Warn("protected zone below its floor is no longer served",
-			"zone", zoneKey, "served", versionOf(served), "floor", floor)
+		t.evictLocked(zoneKey, "protected zone below its floor is no longer served")
 	}
 	return nil
+}
+
+// Hold guards zone while its floor is not known: it stops serving the zone and
+// refuses every version until Protect supplies a floor. A floor already known
+// is kept, so the floor that Protect then supplies can only raise it.
+func (t *Config) Hold(zone string) error {
+	zoneKey, err := guardKey(zone)
+	if err != nil {
+		return err
+	}
+	t.Mu.Lock()
+	defer t.Mu.Unlock()
+	g := t.guards[zoneKey]
+	g.held = true
+	t.setGuardLocked(zoneKey, g)
+	t.evictLocked(zoneKey, "held protected zone is no longer served")
+	return nil
+}
+
+func guardKey(zone string) (string, error) {
+	zoneKey := CanonicalZone(strings.TrimSpace(zone))
+	if zoneKey == "" || zoneKey == "." {
+		return "", errors.New("protect zone: empty zone name")
+	}
+	return zoneKey, nil
+}
+
+// setGuardLocked records g for zoneKey. The caller holds the write lock.
+func (t *Config) setGuardLocked(zoneKey string, g zoneGuard) {
+	if t.guards == nil {
+		t.guards = make(map[string]zoneGuard)
+	}
+	t.guards[zoneKey] = g
+}
+
+// evictLocked stops serving zoneKey. The caller holds the write lock.
+func (t *Config) evictLocked(zoneKey, msg string) {
+	served, ok := t.Domain[zoneKey]
+	if !ok {
+		return
+	}
+	t.dropZoneRecords(zoneKey, served.RecordRef)
+	delete(t.Domain, zoneKey)
+	slog.Warn(msg, "zone", zoneKey, "served", versionOf(served))
 }
 
 // Served returns the version of zone being served, and false when none is.
@@ -79,36 +124,79 @@ func (t *Config) Served(zone string) (ZoneVersion, bool) {
 	return versionOf(d), ok
 }
 
-// Held reports whether name is under a protected zone that has no acceptable
-// version loaded, with no loaded zone closer to name. Such a name gets no
-// answer from this server and is not forwarded.
-func (t *Config) Held(name string) bool {
+// Resolve finds, in one read, the zone closest to name: a loaded zone gives
+// (zone, true, false); a protected zone with no version loaded gives held, and
+// such a name gets no answer and is not forwarded; no zone gives neither.
+func (t *Config) Resolve(name string) (zone string, auth, held bool) {
 	t.Mu.RLock()
 	defer t.Mu.RUnlock()
-	if len(t.floors) == 0 {
-		return false
-	}
+	zone, auth, held, _ = t.resolveLocked(name)
+	return zone, auth, held
+}
+
+// Held reports whether Resolve gives held for name.
+func (t *Config) Held(name string) bool {
+	_, _, held := t.Resolve(name)
+	return held
+}
+
+// resolveLocked is Resolve, and also reports whether a protected zone is at or
+// above the zone found. The caller holds the lock.
+func (t *Config) resolveLocked(name string) (zone string, auth, held, guarded bool) {
 	labels := strings.Split(CanonicalFQDN(name), ".")
 	for i := range labels {
 		candidate := strings.TrimSuffix(strings.Join(labels[i:], "."), ".")
+		_, protected := t.guards[candidate]
 		if _, ok := t.Domain[candidate]; ok {
-			return false
+			if zone == "" {
+				zone, auth = candidate, true
+			}
+		} else if protected && zone == "" {
+			return "", false, true, true
 		}
-		if _, ok := t.floors[candidate]; ok {
-			return true
+		if protected && zone != "" {
+			return zone, auth, false, true
+		}
+		if zone != "" && len(t.guards) == 0 {
+			break
 		}
 	}
-	return false
+	return zone, auth, false, false
+}
+
+// Glue returns the records of name for qtype and qclass that an answer may add
+// as additional data. Under a protected zone only the records of the zone that
+// owns name count, so a held zone gives none; elsewhere every record does.
+func (t *Config) Glue(name string, qtype, qclass uint16) []Records {
+	t.Mu.RLock()
+	defer t.Mu.RUnlock()
+	key := DomainLookup{Domain: CanonicalFQDN(name), Type: qtype, Class: qclass}
+	zone, _, _, guarded := t.resolveLocked(name)
+	if !guarded {
+		return slices.Clone(t.Records[key])
+	}
+	var out []Records
+	for _, r := range t.Records[key] {
+		if r.Zone == zone {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // admitLocked reports whether cand may replace the served version of zoneKey.
 // The caller holds the write lock.
 func (t *Config) admitLocked(zoneKey string, cand Domain) bool {
-	floor, guarded := t.floors[zoneKey]
+	g, guarded := t.guards[zoneKey]
 	if !guarded {
 		return true
 	}
 	v := versionOf(cand)
+	if g.held {
+		slog.Warn("held protected zone candidate refused", "zone", zoneKey, "candidate", v)
+		return false
+	}
+	floor := g.floor
 	if v.below(floor) {
 		slog.Warn("protected zone candidate below its floor refused", "zone", zoneKey, "candidate", v, "floor", floor)
 		return false
@@ -141,7 +229,7 @@ func (t *Config) RemoveZone(zone string) (ZoneVersion, error) {
 	t.Mu.Lock()
 	defer t.Mu.Unlock()
 	zoneKey := CanonicalZone(zone)
-	if _, guarded := t.floors[zoneKey]; guarded {
+	if _, guarded := t.guards[zoneKey]; guarded {
 		slog.Warn("protected zone removal refused", "zone", zoneKey)
 		return versionOf(t.Domain[zoneKey]), fmt.Errorf("remove zone %s: %w", zoneKey, ErrZoneRefused)
 	}
@@ -155,7 +243,7 @@ func (t *Config) RemoveZone(zone string) (ZoneVersion, error) {
 func (t *Config) ReplaceAll(fresh *Config) {
 	t.Mu.Lock()
 	defer t.Mu.Unlock()
-	for zoneKey := range t.floors {
+	for zoneKey := range t.guards {
 		cand, inFresh := fresh.Domain[zoneKey]
 		if inFresh && t.admitLocked(zoneKey, cand) {
 			continue

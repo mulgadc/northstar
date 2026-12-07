@@ -206,3 +206,100 @@ func TestReloadZoneServed_UnprotectedFollowsTheStore(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, config.ZoneVersion{}, served)
 }
+
+// A body at the object of one zone that declares another zone, or that does
+// not parse, changes no zone and reports what the requested zone serves.
+func TestReloadZoneServed_WrongApexChangesNothing(t *testing.T) {
+	current := pilotZone(2, "10.9.0.1")
+	other := "version = 1.0\n[domain]\ndomain = \"other.test\"\nfence = 1\n[[records]]\ndomain = \"\"\naddress = \"10.7.0.1\"\n"
+	st, s3srv := newZoneStore(t, map[string]string{"pilot.test.toml": current, "other.test.toml": other})
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	srv, err := server.NewServer(config.ServerConfig{
+		Listen:       addr,
+		SyncInterval: 3600,
+		S3:           config.S3Config{Endpoint: s3srv.URL, Region: "us-east-1", Bucket: "northstar", AccessKey: "AKIATEST", SecretKey: "secret"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, srv.Start(context.Background()))
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	pilot := config.ZoneVersion{Fence: 2, ETag: fakeETag(current)}
+
+	for _, protect := range []bool{false, true} {
+		if protect {
+			require.NoError(t, srv.Protect("pilot.test", pilot))
+		}
+		for name, body := range map[string]string{
+			"wrong apex": strings.NewReplacer("fence = 1", "fence = 9", "10.7.0.1", "10.6.0.1").Replace(other),
+			"no apex":    "version = 1.0\n[domain]\nfence = 9\n",
+			"malformed":  "version = 1.0\n[domain\n",
+		} {
+			st.set("pilot.test.toml", body)
+			served, err := srv.ReloadZoneServed("pilot.test")
+			require.Error(t, err, "%s protect=%v", name, protect)
+			assert.Equal(t, pilot, served, "%s protect=%v", name, protect)
+			assert.Equal(t, []string{"10.9.0.1"}, answerAddrs(query(t, addr, "web.pilot.test", dns.TypeA)), name)
+			assert.Equal(t, []string{"10.7.0.1"}, answerAddrs(query(t, addr, "other.test", dns.TypeA)), "%s: the other zone is unchanged", name)
+		}
+	}
+}
+
+func answerAddrs(r *dns.Msg) []string {
+	var out []string
+	for _, rr := range r.Answer {
+		if a, ok := rr.(*dns.A); ok {
+			out = append(out, a.A.String())
+		}
+	}
+	return out
+}
+
+// With the floor not yet known, a held apex serves no stored body, even a
+// fenced one. Once the floor is supplied, the matching body loads.
+func TestProtectedApex_HeldUntilTheFloorIsKnown(t *testing.T) {
+	stale, current := pilotZone(1, "10.9.0.1"), pilotZone(2, "")
+	st, s3srv := newZoneStore(t, map[string]string{
+		"pilot.test.toml": stale,
+		"other.test.toml": "version = 1.0\n[domain]\ndomain = \"other.test\"\n[[records]]\ndomain = \"\"\naddress = \"10.7.0.1\"\n",
+	})
+	upstream, asked := countingUpstream(t)
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	srv, err := server.NewServer(config.ServerConfig{
+		Listen:       addr,
+		SyncInterval: 3600,
+		S3:           config.S3Config{Endpoint: s3srv.URL, Region: "us-east-1", Bucket: "northstar", AccessKey: "AKIATEST", SecretKey: "secret"},
+		Upstream:     config.UpstreamConfig{Nameservers: []string{upstream}, AllowRecursion: true},
+	})
+	require.NoError(t, err)
+	require.NoError(t, srv.Hold("pilot.test"))
+	require.NoError(t, srv.Start(context.Background()))
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	for _, body := range []string{stale, current} {
+		st.set("pilot.test.toml", body)
+		require.NoError(t, srv.Reload())
+		served, err := srv.ReloadZoneServed("pilot.test")
+		require.ErrorIs(t, err, config.ErrZoneRefused)
+		assert.Equal(t, config.ZoneVersion{}, served)
+		r := query(t, addr, "web.pilot.test", dns.TypeA)
+		assert.Equal(t, dns.RcodeServerFailure, r.Rcode)
+		assert.Empty(t, r.Answer)
+	}
+	assert.Zero(t, asked.Load(), "a held apex is not forwarded")
+	assert.Equal(t, []string{"10.7.0.1"}, answerAddrs(query(t, addr, "other.test", dns.TypeA)), "other zones are served")
+
+	floor := config.ZoneVersion{Fence: 2, ETag: fakeETag(current)}
+	require.NoError(t, srv.Protect("pilot.test", floor))
+	st.set("pilot.test.toml", stale)
+	_, err = srv.ReloadZoneServed("pilot.test")
+	require.ErrorIs(t, err, config.ErrZoneRefused, "the known floor refuses the stale body")
+
+	st.set("pilot.test.toml", current)
+	served, err := srv.ReloadZoneServed("pilot.test")
+	require.NoError(t, err)
+	assert.Equal(t, floor, served)
+	r := query(t, addr, "pilot.test", dns.TypeA)
+	assert.Equal(t, []string{"10.0.0.1"}, answerAddrs(r))
+	r = query(t, addr, "web.pilot.test", dns.TypeA)
+	assert.Empty(t, r.Answer)
+	assert.True(t, r.Authoritative)
+}

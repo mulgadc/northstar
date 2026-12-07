@@ -23,6 +23,8 @@ type Handler struct {
 	// refuses everyone, so a Handler built without one is authoritative-only.
 	Recursion *RecursionPolicy
 	inst      *instruments
+	// afterResolve, when set, runs between the zone choice and the record reads.
+	afterResolve func()
 }
 
 // NewHandler constructs a Handler wired for OTel metrics/traces bound to the
@@ -131,16 +133,17 @@ func (h *Handler) serve(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) *
 		msg.Extra = append(msg.Extra, ednsOpt)
 	}
 
-	// A protected zone with no acceptable version loaded is not answered from
-	// an older copy, a parent zone or an upstream resolver.
-	if h.Conf.Held(lookupName) {
+	// One read picks the zone. A protected zone with no acceptable version
+	// loaded is not answered from an older copy, a parent zone or upstream.
+	zone, isAuth, held := h.Conf.Resolve(lookupName)
+	if held {
 		slog.Debug("protected zone not loaded", "domain", domain)
 		msg.SetRcode(r, dns.RcodeServerFailure)
 		return &msg
 	}
-
-	// Check if we are authoritative for this domain
-	zone, isAuth := h.Conf.FindZone(lookupName)
+	if h.afterResolve != nil {
+		h.afterResolve()
+	}
 
 	records, cname := h.find(zone, isAuth, lookupName, qtype, qclass)
 	if cname != nil {
@@ -395,10 +398,7 @@ func (h *Handler) lookupExtra(address string, qtype uint16, qclass uint16) []dns
 	address = config.CanonicalFQDN(address)
 
 	// Lookup A records for the given address (glue records)
-	query := config.DomainLookup{Domain: address, Type: qtype, Class: qclass}
-	h.Conf.Mu.RLock()
-	records := h.Conf.Records[query]
-	h.Conf.Mu.RUnlock()
+	records := h.Conf.Glue(address, qtype, qclass)
 
 	var extra []dns.RR
 	for _, r := range records {

@@ -32,8 +32,8 @@ type Config struct {
 	Domain  map[string]Domain
 	Mu      sync.RWMutex
 
-	// floors holds the protected zones and the lowest version each may serve.
-	floors map[string]ZoneVersion
+	// guards holds the protected zones.
+	guards map[string]zoneGuard
 }
 
 type ConfigArr struct {
@@ -580,7 +580,7 @@ func (t *Config) AddZone(myconfig ConfigArr) {
 	defer t.Mu.Unlock()
 
 	zoneKey := CanonicalZone(myconfig.Domain.Domain)
-	if _, guarded := t.floors[zoneKey]; guarded {
+	if _, guarded := t.guards[zoneKey]; guarded {
 		if t.admitLocked(zoneKey, myconfig.Domain) {
 			t.replaceLocked(zoneKey, myconfig)
 		}
@@ -761,6 +761,12 @@ func zoneChanged(item s3types.Object, loaded Domain) bool {
 	}
 
 	return !item.LastModified.Equal(loaded.Modified)
+}
+
+// CheckZoneFile reports an error when the zone file name disagrees with the
+// domain the file declares, with the same check as the poll and full load.
+func CheckZoneFile(filename, domain string) error {
+	return checkConfigDomainMatch(filename, domain)
 }
 
 // checkConfigDomainMatch rejects a zone file whose name disagrees with the
