@@ -10,10 +10,13 @@ import (
 // library writes stream replies with no deadline of its own.
 const tcpWriteTimeout = 2 * time.Second
 
-// streamListener is the TCP or, with cfg, DoT listener over raw. Each write
-// to a client must finish within tcpWriteTimeout.
-func streamListener(raw net.Listener, cfg *tls.Config) net.Listener {
-	var l net.Listener = &writeDeadlineListener{Listener: raw}
+// streamListener is the TCP or, with cfg, DoT listener over raw. On a guarded
+// server each write to a client must finish within tcpWriteTimeout.
+func streamListener(raw net.Listener, cfg *tls.Config, guarded bool) net.Listener {
+	l := raw
+	if guarded {
+		l = &writeDeadlineListener{Listener: raw}
+	}
 	if cfg != nil {
 		return tls.NewListener(l, cfg)
 	}
@@ -33,14 +36,21 @@ func (l *writeDeadlineListener) Accept() (net.Conn, error) {
 	return &writeDeadlineConn{Conn: c}, nil
 }
 
-// writeDeadlineConn fails a write that a client does not read in time.
+// writeDeadlineConn fails a write that a client does not read in time, and
+// closes the connection after a failed write, so no later reply follows a
+// partial frame.
 type writeDeadlineConn struct {
 	net.Conn
 }
 
 func (c *writeDeadlineConn) Write(b []byte) (int, error) {
-	if err := c.SetWriteDeadline(time.Now().Add(tcpWriteTimeout)); err != nil {
-		return 0, err
+	err := c.SetWriteDeadline(time.Now().Add(tcpWriteTimeout))
+	n := 0
+	if err == nil {
+		n, err = c.Conn.Write(b)
 	}
-	return c.Conn.Write(b)
+	if err != nil {
+		_ = c.Close()
+	}
+	return n, err
 }

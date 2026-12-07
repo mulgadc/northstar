@@ -325,7 +325,7 @@ func (config *Config) MonitorConfig(ctx context.Context, zone_dir string, s3cfg 
 						continue
 					}
 
-					if config.aliasOfProtected(event.Name, myconfig.Domain.Domain) {
+					if config.aliasOfProtected(filepath.Base(event.Name), myconfig.Domain.Domain) {
 						slog.Warn("MonitorConfig: protected zone is read only from its exact key", "name", event.Name)
 					} else if err := checkConfigDomainMatch(event.Name, myconfig.Domain.Domain); err == nil {
 						config.ReplaceZone(myconfig)
@@ -592,7 +592,7 @@ func readZoneFiles(zone_dir string, s3cfg *S3Config, skip func(key, domain strin
 			}
 
 			myconfig, err := ReadZone(filename, info.ModTime(), nil)
-			if err == nil && skip != nil && skip(filename, myconfig.Domain.Domain) {
+			if err == nil && skip != nil && skip(file.Name(), myconfig.Domain.Domain) {
 				slog.Warn("protected zone is read only from its exact key", "key", filename)
 			} else if err == nil {
 				t.AddZone(myconfig)

@@ -31,24 +31,28 @@ func startOnStore(t *testing.T, objects map[string]string, setup func(*server.Se
 	return st, srv, addr
 }
 
-// A restart with a stale body under another spelling of a protected apex
-// serves only the exact key. After the reload acknowledges the floor, the
-// withdrawn name has no answer.
+// A restart with a stale body under another spelling or another prefix of a
+// protected apex key serves only the exact key. After the reload acknowledges
+// the floor, the withdrawn name has no answer.
 func TestProtectedApex_RestartReadsOnlyTheExactKey(t *testing.T) {
 	stale, current := pilotZone(1, "10.9.0.1"), pilotZone(2, "")
 	floor := config.ZoneVersion{Fence: 2, ETag: fakeETag(current)}
-	_, srv, addr := startOnStore(t, map[string]string{
-		"Pilot.test.toml": stale,
-		"pilot.test.toml": current,
-	}, func(srv *server.Server) { require.NoError(t, srv.Protect("pilot.test", floor)) })
+	for _, aliasKey := range []string{"Pilot.test.toml", "archive/pilot.test.toml"} {
+		t.Run(aliasKey, func(t *testing.T) {
+			_, srv, addr := startOnStore(t, map[string]string{
+				aliasKey:          stale,
+				"pilot.test.toml": current,
+			}, func(srv *server.Server) { require.NoError(t, srv.Protect("pilot.test", floor)) })
 
-	served, err := srv.ReloadZoneServed("pilot.test")
-	require.NoError(t, err)
-	assert.Equal(t, floor, served)
-	r := query(t, addr, "web.pilot.test", dns.TypeA)
-	assert.Empty(t, r.Answer, "the withdrawn name is absent after the acknowledgement")
-	assert.True(t, r.Authoritative)
-	assert.Equal(t, []string{"10.0.0.1"}, answerAddrs(query(t, addr, "pilot.test", dns.TypeA)))
+			served, err := srv.ReloadZoneServed("pilot.test")
+			require.NoError(t, err)
+			assert.Equal(t, floor, served)
+			r := query(t, addr, "web.pilot.test", dns.TypeA)
+			assert.Empty(t, r.Answer, "the withdrawn name is absent after the acknowledgement")
+			assert.True(t, r.Authoritative)
+			assert.Equal(t, []string{"10.0.0.1"}, answerAddrs(query(t, addr, "pilot.test", dns.TypeA)))
+		})
+	}
 }
 
 // A held apex given the ETag of an unfenced body as its first floor loads

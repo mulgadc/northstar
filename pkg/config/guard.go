@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -97,13 +96,13 @@ func (t *Config) Hold(zone string) error {
 	return nil
 }
 
-// aliasOfProtected reports whether the object key names the protected zone
-// domain by a key other than its exact canonical key.
+// aliasOfProtected reports whether key, the complete object key or a local
+// file name, is not the exact canonical key of the protected zone domain.
 func (t *Config) aliasOfProtected(key, domain string) bool {
 	t.Mu.RLock()
 	defer t.Mu.RUnlock()
 	_, ok := t.guards[CanonicalZone(domain)]
-	return ok && filepath.Base(key) != zoneObjectKey(domain)
+	return ok && key != zoneObjectKey(domain)
 }
 
 func guardKey(zone string) (string, error) {

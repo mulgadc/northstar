@@ -14,46 +14,49 @@ import (
 )
 
 // A protected apex is read only from its exact key. A body stored under
-// another spelling of the apex, even at a higher fence, is never mixed into
-// the served version by the full load or installed by the poll, and other
-// zones still load from any spelling.
+// another spelling or another prefix of the apex key, even at a higher fence,
+// is never mixed into the served version by the full load or installed by the
+// poll, and other zones still load from any spelling.
 func TestProtectedApex_OnlyTheExactKeyLoads(t *testing.T) {
 	alias, current := apexBody(5, "10.9.0.1"), apexBody(2, "")
 	otherAlias := strings.Replace(otherBody("10.7.0.1"), "other.test", "Other.Test", 1)
-	st, cfg := newStore(t, map[string]string{
-		"Pilot.test.toml": alias,
-		apex + ".toml":    current,
-		"Other.test.toml": otherAlias,
-	})
 	floor := ZoneVersion{Fence: 2, ETag: etagOf(current)}
-	db := newConfigDB()
-	require.NoError(t, db.Protect(apex, floor))
+	for _, aliasKey := range []string{"Pilot.test.toml", "archive/" + apex + ".toml"} {
+		t.Run(aliasKey, func(t *testing.T) {
+			_, cfg := newStore(t, map[string]string{
+				aliasKey:          alias,
+				apex + ".toml":    current,
+				"Other.test.toml": otherAlias,
+			})
+			db := newConfigDB()
+			require.NoError(t, db.Protect(apex, floor))
 
-	require.NoError(t, db.ReloadAll("s3://zones", cfg))
-	served, _ := db.Served(apex)
-	assert.Equal(t, floor, served)
-	assert.Empty(t, webAddrs(db), "no record of the other key is served")
-	_, ok := db.Served("other.test")
-	assert.True(t, ok, "an unprotected zone still loads from another spelling")
+			require.NoError(t, db.ReloadAll("s3://zones", cfg))
+			served, _ := db.Served(apex)
+			assert.Equal(t, floor, served)
+			assert.Empty(t, webAddrs(db), "no record of the other key is served")
+			_, ok := db.Served("other.test")
+			assert.True(t, ok, "an unprotected zone still loads from another spelling")
 
-	require.NoError(t, db.syncS3(context.Background(), newS3Client(cfg), "s3://zones", cfg))
-	served, _ = db.Served(apex)
-	assert.Equal(t, floor, served, "the poll does not install the other key")
-	assert.Empty(t, webAddrs(db))
+			require.NoError(t, db.syncS3(context.Background(), newS3Client(cfg), "s3://zones", cfg))
+			served, _ = db.Served(apex)
+			assert.Equal(t, floor, served, "the poll does not install the other key")
+			assert.Empty(t, webAddrs(db))
 
-	served, err := reload(t, db, cfg)
-	require.NoError(t, err)
-	assert.Equal(t, floor, served)
-	assert.Empty(t, webAddrs(db), "the acknowledged version has no withdrawn record")
+			served, err := reload(t, db, cfg)
+			require.NoError(t, err)
+			assert.Equal(t, floor, served)
+			assert.Empty(t, webAddrs(db), "the acknowledged version has no withdrawn record")
+		})
+	}
 
-	st.remove("Pilot.test.toml")
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "Pilot.test.toml"), []byte(alias), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, apex+".toml"), []byte(current), 0o600))
 	disk := newConfigDB()
 	require.NoError(t, disk.Protect(apex, ZoneVersion{Fence: 2}))
 	require.NoError(t, disk.ReloadAll(dir, nil))
-	served, _ = disk.Served(apex)
+	served, _ := disk.Served(apex)
 	assert.Equal(t, ZoneVersion{Fence: 2}, served)
 	assert.Empty(t, webAddrs(disk), "a local load also reads only the exact file")
 }
@@ -150,4 +153,9 @@ func TestProtectedApex_WatchReadsOnlyTheExactKey(t *testing.T) {
 	v, _ := db.Served(apex)
 	assert.Equal(t, ZoneVersion{Fence: 2}, v)
 	assert.Empty(t, webAddrs(db))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, apex+".toml"), []byte(apexBody(3, "10.9.0.3")), 0o600))
+	require.Eventually(t, func() bool { v, _ := db.Served(apex); return v.Fence == 3 }, 10*time.Second, 10*time.Millisecond,
+		"the exact file is still watched")
+	assert.Equal(t, []string{"10.9.0.3"}, webAddrs(db))
 }

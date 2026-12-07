@@ -136,6 +136,14 @@ func (s *Server) Hold(zone string) error {
 	return s.guard(zone, func() error { return s.zoneDB.Hold(zone) })
 }
 
+// guarded reports whether any zone is protected or held. Zones are registered
+// before Start, so this is fixed once listeners open.
+func (s *Server) guarded() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.protected) > 0
+}
+
 // guard runs apply for zone, and refuses a zone first guarded after Start.
 func (s *Server) guard(zone string, apply func() error) error {
 	zoneKey := config.CanonicalZone(strings.TrimSpace(zone))
@@ -243,7 +251,7 @@ func (s *Server) listenUDPTCP(addr string) error {
 		_ = pc.Close()
 		return fmt.Errorf("bind tcp %s: %w", addr, err)
 	}
-	tcp := &dns.Server{Listener: streamListener(l, nil), Handler: &taggedHandler{inner: s.handler, transport: "tcp"}}
+	tcp := &dns.Server{Listener: streamListener(l, nil, s.guarded()), Handler: &taggedHandler{inner: s.handler, transport: "tcp"}}
 
 	s.track(udp, tcp)
 	s.serve(udp, "udp", addr)
@@ -268,7 +276,7 @@ func (s *Server) listenDoT() error {
 	if err != nil {
 		return fmt.Errorf("bind dot %s: %w", s.cfg.DotListen, err)
 	}
-	l := streamListener(raw, &tls.Config{Certificates: []tls.Certificate{cert}})
+	l := streamListener(raw, &tls.Config{Certificates: []tls.Certificate{cert}}, s.guarded())
 
 	dot := &dns.Server{Listener: l, Net: "tcp-tls", Handler: &taggedHandler{inner: s.handler, transport: "tcp-tls"}}
 	s.track(dot)
