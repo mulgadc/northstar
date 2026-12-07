@@ -212,22 +212,22 @@ func TestReloadZoneServed_UnprotectedFollowsTheStore(t *testing.T) {
 func TestReloadZoneServed_WrongApexChangesNothing(t *testing.T) {
 	current := pilotZone(2, "10.9.0.1")
 	other := "version = 1.0\n[domain]\ndomain = \"other.test\"\nfence = 1\n[[records]]\ndomain = \"\"\naddress = \"10.7.0.1\"\n"
-	st, s3srv := newZoneStore(t, map[string]string{"pilot.test.toml": current, "other.test.toml": other})
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	srv, err := server.NewServer(config.ServerConfig{
-		Listen:       addr,
-		SyncInterval: 3600,
-		S3:           config.S3Config{Endpoint: s3srv.URL, Region: "us-east-1", Bucket: "northstar", AccessKey: "AKIATEST", SecretKey: "secret"},
-	})
-	require.NoError(t, err)
-	require.NoError(t, srv.Start(context.Background()))
-	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 	pilot := config.ZoneVersion{Fence: 2, ETag: fakeETag(current)}
 
 	for _, protect := range []bool{false, true} {
+		st, s3srv := newZoneStore(t, map[string]string{"pilot.test.toml": current, "other.test.toml": other})
+		addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+		srv, err := server.NewServer(config.ServerConfig{
+			Listen:       addr,
+			SyncInterval: 3600,
+			S3:           config.S3Config{Endpoint: s3srv.URL, Region: "us-east-1", Bucket: "northstar", AccessKey: "AKIATEST", SecretKey: "secret"},
+		})
+		require.NoError(t, err)
 		if protect {
 			require.NoError(t, srv.Protect("pilot.test", pilot))
 		}
+		require.NoError(t, srv.Start(context.Background()))
+		t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 		for name, body := range map[string]string{
 			"wrong apex": strings.NewReplacer("fence = 1", "fence = 9", "10.7.0.1", "10.6.0.1").Replace(other),
 			"no apex":    "version = 1.0\n[domain]\nfence = 9\n",

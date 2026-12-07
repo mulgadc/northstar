@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -35,9 +36,11 @@ func (v ZoneVersion) below(floor ZoneVersion) bool {
 }
 
 // zoneGuard is the state of one protected zone: the lowest version it may
-// serve, and whether it is held until a known floor is supplied.
+// serve, whether that floor is known, and whether the zone is held until a
+// known floor is supplied.
 type zoneGuard struct {
 	floor ZoneVersion
+	known bool
 	held  bool
 }
 
@@ -58,15 +61,15 @@ func (t *Config) Protect(zone string, floor ZoneVersion) error {
 	changed := false
 	defer t.unlockAndDrain(&changed)
 
-	if cur, ok := t.guards[zoneKey]; ok {
-		if cur.floor != (ZoneVersion{}) && cur.floor.Fence == floor.Fence && cur.floor.ETag != floor.ETag {
+	if cur, ok := t.guards[zoneKey]; ok && cur.known {
+		if cur.floor.Fence == floor.Fence && cur.floor.ETag != floor.ETag {
 			return fmt.Errorf("protect zone %s: %v conflicts with floor %v", zoneKey, floor, cur.floor)
 		}
 		if floor.Fence <= cur.floor.Fence {
 			floor = cur.floor
 		}
 	}
-	t.setGuardLocked(zoneKey, zoneGuard{floor: floor})
+	t.setGuardLocked(zoneKey, zoneGuard{floor: floor, known: true})
 	if served, ok := t.Domain[zoneKey]; ok && versionOf(served).below(floor) {
 		changed = t.evictLocked(zoneKey, "protected zone below its floor is no longer served")
 	}
@@ -87,11 +90,20 @@ func (t *Config) Hold(zone string) error {
 	g := t.guards[zoneKey]
 	g.held = true
 	if served, ok := t.Domain[zoneKey]; ok && served.Fence >= g.floor.Fence {
-		g.floor = versionOf(served)
+		g.floor, g.known = versionOf(served), true
 	}
 	t.setGuardLocked(zoneKey, g)
 	changed = t.evictLocked(zoneKey, "held protected zone is no longer served")
 	return nil
+}
+
+// aliasOfProtected reports whether the object key names the protected zone
+// domain by a key other than its exact canonical key.
+func (t *Config) aliasOfProtected(key, domain string) bool {
+	t.Mu.RLock()
+	defer t.Mu.RUnlock()
+	_, ok := t.guards[CanonicalZone(domain)]
+	return ok && filepath.Base(key) != zoneObjectKey(domain)
 }
 
 func guardKey(zone string) (string, error) {

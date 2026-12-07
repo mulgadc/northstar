@@ -325,7 +325,9 @@ func (config *Config) MonitorConfig(ctx context.Context, zone_dir string, s3cfg 
 						continue
 					}
 
-					if err := checkConfigDomainMatch(event.Name, myconfig.Domain.Domain); err == nil {
+					if config.aliasOfProtected(event.Name, myconfig.Domain.Domain) {
+						slog.Warn("MonitorConfig: protected zone is read only from its exact key", "name", event.Name)
+					} else if err := checkConfigDomainMatch(event.Name, myconfig.Domain.Domain); err == nil {
 						config.ReplaceZone(myconfig)
 					} else {
 						slog.Error("MonitorConfig: domain and config file mismatch", "name", event.Name, "error", err)
@@ -335,7 +337,7 @@ func (config *Config) MonitorConfig(ctx context.Context, zone_dir string, s3cfg 
 				if event.Op&fsnotify.Remove == fsnotify.Remove {
 					slog.Info("MonitorConfig: zone file removed", "name", event.Name)
 
-					domain := strings.Replace(filepath.Base(event.Name), ".toml", "", 1)
+					domain := strings.TrimSuffix(filepath.Base(event.Name), ".toml")
 					config.DeleteZone(domain)
 				}
 
@@ -394,7 +396,7 @@ func (config *Config) syncS3(ctx context.Context, svc s3.ListObjectsV2APIClient,
 			continue
 		}
 
-		domain := strings.Replace(*item.Key, ".toml", "", 1)
+		domain := strings.TrimSuffix(*item.Key, ".toml")
 		configsync[domain] = true
 
 		config.Mu.RLock()
@@ -417,6 +419,10 @@ func (config *Config) syncS3(ctx context.Context, svc s3.ListObjectsV2APIClient,
 
 		if err := checkConfigDomainMatch(*item.Key, myconfig.Domain.Domain); err != nil {
 			slog.Error("MonitorConfig: domain and config file mismatch, entry skipped", "domain", domain, "key", *item.Key, "error", err)
+			continue
+		}
+		if config.aliasOfProtected(*item.Key, myconfig.Domain.Domain) {
+			slog.Warn("MonitorConfig: protected zone is read only from its exact key", "key", *item.Key)
 			continue
 		}
 
@@ -506,6 +512,24 @@ func ApplyDefaults(config *ConfigArr, lastModified time.Time) {
 // must be non-nil; otherwise it reads from the local filesystem. A failure to
 // enumerate the source returns an error; individual bad zones are logged and skipped.
 func ReadZoneFiles(zone_dir string, s3cfg *S3Config) (*Config, error) {
+	return readZoneFiles(zone_dir, s3cfg, nil)
+}
+
+// ReloadAll reads every zone from zone_dir and swaps the database, as
+// ReadZoneFiles and ReplaceAll do. A protected zone is read only from its exact
+// canonical key, so a body stored under another spelling never mixes with it.
+func (t *Config) ReloadAll(zone_dir string, s3cfg *S3Config) error {
+	fresh, err := readZoneFiles(zone_dir, s3cfg, t.aliasOfProtected)
+	if err != nil {
+		return err
+	}
+	t.ReplaceAll(fresh)
+	return nil
+}
+
+// readZoneFiles is ReadZoneFiles. It skips each zone for which skip, when set,
+// is true of the object key and the declared domain.
+func readZoneFiles(zone_dir string, s3cfg *S3Config, skip func(key, domain string) bool) (*Config, error) {
 	slog.Info("ReadZoneFiles: reading", "dir", zone_dir)
 
 	t := &Config{}
@@ -539,7 +563,9 @@ func ReadZoneFiles(zone_dir string, s3cfg *S3Config) (*Config, error) {
 				if err == nil {
 					err = checkConfigDomainMatch(*item.Key, myconfig.Domain.Domain)
 
-					if err == nil {
+					if err == nil && skip != nil && skip(*item.Key, myconfig.Domain.Domain) {
+						slog.Warn("protected zone is read only from its exact key", "key", *item.Key)
+					} else if err == nil {
 						t.AddZone(myconfig)
 					} else {
 						slog.Error("unable to load item", "key", *item.Key, "error", err)
@@ -566,7 +592,9 @@ func ReadZoneFiles(zone_dir string, s3cfg *S3Config) (*Config, error) {
 			}
 
 			myconfig, err := ReadZone(filename, info.ModTime(), nil)
-			if err == nil {
+			if err == nil && skip != nil && skip(filename, myconfig.Domain.Domain) {
+				slog.Warn("protected zone is read only from its exact key", "key", filename)
+			} else if err == nil {
 				t.AddZone(myconfig)
 			}
 		}
@@ -768,18 +796,12 @@ func zoneChanged(item s3types.Object, loaded Domain) bool {
 	return !item.LastModified.Equal(loaded.Modified)
 }
 
-// CheckZoneFile reports an error when the zone file name disagrees with the
-// domain the file declares, with the same check as the poll and full load.
-func CheckZoneFile(filename, domain string) error {
-	return checkConfigDomainMatch(filename, domain)
-}
-
 // checkConfigDomainMatch rejects a zone file whose name disagrees with the
 // domain it declares. Compared case-insensitively: the two are the same DNS
 // name whatever their spelling, and rejecting the file outright would take the
 // zone offline rather than serve it under a canonical key.
 func checkConfigDomainMatch(filename string, domain string) (err error) {
-	filecheck := strings.Replace(filepath.Base(filename), ".toml", "", 1)
+	filecheck := strings.TrimSuffix(filepath.Base(filename), ".toml")
 
 	if !strings.EqualFold(filecheck, domain) {
 		err = fmt.Errorf("config file %s (%s) does not match domain entry %s", filename, filecheck, domain)

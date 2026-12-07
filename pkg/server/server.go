@@ -26,8 +26,11 @@ type Server struct {
 	cfg     config.ServerConfig
 	zoneDB  *config.Config
 	handler *backend.Handler
+	listen  func(network, addr string) (net.Listener, error)
 
 	mu          sync.Mutex
+	started     bool
+	protected   map[string]bool
 	servers     []*dns.Server
 	httpServers []*http.Server
 	cancel      context.CancelFunc
@@ -59,6 +62,7 @@ func NewServer(cfg config.ServerConfig) (*Server, error) {
 		cfg:     cfg,
 		zoneDB:  zoneDB,
 		handler: backend.NewHandler(zoneDB, upstream, recursion),
+		listen:  net.Listen,
 	}, nil
 }
 
@@ -66,6 +70,10 @@ func NewServer(cfg config.ServerConfig) (*Server, error) {
 // the live zone-sync loop. It is non-blocking: listeners run in background
 // goroutines and bind errors are returned synchronously.
 func (s *Server) Start(ctx context.Context) error {
+	s.mu.Lock()
+	s.started = true
+	s.mu.Unlock()
+
 	if err := s.Reload(); err != nil {
 		return err
 	}
@@ -108,27 +116,42 @@ func (s *Server) Start(ctx context.Context) error {
 // in-memory zone database. On a source enumeration failure the existing zone DB
 // is kept untouched, so a transient S3 outage cannot wipe authoritative data.
 func (s *Server) Reload() error {
-	fresh, err := config.ReadZoneFiles(s.cfg.ZoneSource(), s.cfg.S3Pointer())
-	if err != nil {
+	if err := s.zoneDB.ReloadAll(s.cfg.ZoneSource(), s.cfg.S3Pointer()); err != nil {
 		return fmt.Errorf("reload zones: %w", err)
 	}
-
-	s.zoneDB.ReplaceAll(fresh)
-
 	return nil
 }
 
-// Protect guards zone with floor; see config.Config.Protect. Called before
-// Start, the startup load already applies the floor.
+// Protect guards zone with floor; see config.Config.Protect. The first Protect
+// or Hold of a zone must come before Start, so the startup load applies the
+// floor and no reply is built without the guard; later calls update it.
 func (s *Server) Protect(zone string, floor config.ZoneVersion) error {
-	return s.zoneDB.Protect(zone, floor)
+	return s.guard(zone, func() error { return s.zoneDB.Protect(zone, floor) })
 }
 
 // Hold stops serving zone until Protect supplies its floor; see
-// config.Config.Hold. Called before Start, the startup load serves nothing for
-// the zone.
+// config.Config.Hold. As with Protect, the first call for a zone must come
+// before Start.
 func (s *Server) Hold(zone string) error {
-	return s.zoneDB.Hold(zone)
+	return s.guard(zone, func() error { return s.zoneDB.Hold(zone) })
+}
+
+// guard runs apply for zone, and refuses a zone first guarded after Start.
+func (s *Server) guard(zone string, apply func() error) error {
+	zoneKey := config.CanonicalZone(strings.TrimSpace(zone))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started && !s.protected[zoneKey] {
+		return fmt.Errorf("protect zone %s: a zone must first be protected before Start", zoneKey)
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	if s.protected == nil {
+		s.protected = make(map[string]bool)
+	}
+	s.protected[zoneKey] = true
+	return nil
 }
 
 // ReloadZone re-reads a single zone from the configured source and atomically
@@ -171,8 +194,8 @@ func (s *Server) ReloadZoneServed(zone string) (config.ZoneVersion, error) {
 		}
 		return v, nil
 	}
-	if err == nil {
-		err = config.CheckZoneFile(path, fresh.Domain.Domain)
+	if err == nil && config.CanonicalZone(fresh.Domain.Domain) != zone {
+		err = fmt.Errorf("zone object %s declares zone %q", path, fresh.Domain.Domain)
 	}
 	if err != nil {
 		served, _ := s.zoneDB.Served(zone)
@@ -215,12 +238,12 @@ func (s *Server) listenUDPTCP(addr string) error {
 	}
 	udp := &dns.Server{PacketConn: pc, Handler: &taggedHandler{inner: s.handler, transport: "udp"}}
 
-	l, err := net.Listen("tcp", addr)
+	l, err := s.listen("tcp", addr)
 	if err != nil {
 		_ = pc.Close()
 		return fmt.Errorf("bind tcp %s: %w", addr, err)
 	}
-	tcp := &dns.Server{Listener: l, Handler: &taggedHandler{inner: s.handler, transport: "tcp"}}
+	tcp := &dns.Server{Listener: streamListener(l, nil), Handler: &taggedHandler{inner: s.handler, transport: "tcp"}}
 
 	s.track(udp, tcp)
 	s.serve(udp, "udp", addr)
@@ -241,10 +264,11 @@ func (s *Server) listenDoT() error {
 		return fmt.Errorf("load TLS keypair: %w", err)
 	}
 
-	l, err := tls.Listen("tcp", s.cfg.DotListen, &tls.Config{Certificates: []tls.Certificate{cert}})
+	raw, err := s.listen("tcp", s.cfg.DotListen)
 	if err != nil {
 		return fmt.Errorf("bind dot %s: %w", s.cfg.DotListen, err)
 	}
+	l := streamListener(raw, &tls.Config{Certificates: []tls.Certificate{cert}})
 
 	dot := &dns.Server{Listener: l, Net: "tcp-tls", Handler: &taggedHandler{inner: s.handler, transport: "tcp-tls"}}
 	s.track(dot)
