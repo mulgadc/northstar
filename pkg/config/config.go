@@ -34,6 +34,9 @@ type Config struct {
 
 	// guards holds the protected zones.
 	guards map[string]zoneGuard
+	// sendMu orders replies that read a protected zone against later changes
+	// to that zone: a send holds it shared, a change waits for it exclusively.
+	sendMu sync.RWMutex
 }
 
 type ConfigArr struct {
@@ -577,12 +580,14 @@ func ReadZoneFiles(zone_dir string, s3cfg *S3Config) (*Config, error) {
 
 func (t *Config) AddZone(myconfig ConfigArr) {
 	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	changed := false
+	defer t.unlockAndDrain(&changed)
 
 	zoneKey := CanonicalZone(myconfig.Domain.Domain)
 	if _, guarded := t.guards[zoneKey]; guarded {
 		if t.admitLocked(zoneKey, myconfig.Domain) {
 			t.replaceLocked(zoneKey, myconfig)
+			changed = true
 		}
 		return
 	}

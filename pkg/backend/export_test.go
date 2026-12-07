@@ -43,3 +43,8 @@ func SetAfterOrder(u *Upstream, f func()) {
 func SetAfterResolve(h *Handler, f func()) {
 	h.afterResolve = f
 }
+
+// SetBeforeSend runs f each time a reply is built, before it is sent.
+func SetBeforeSend(h *Handler, f func()) {
+	h.beforeSend = f
+}

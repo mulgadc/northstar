@@ -55,7 +55,8 @@ func (t *Config) Protect(zone string, floor ZoneVersion) error {
 	floor.ETag = normaliseETag(floor.ETag)
 
 	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	changed := false
+	defer t.unlockAndDrain(&changed)
 
 	if cur, ok := t.guards[zoneKey]; ok {
 		if cur.floor != (ZoneVersion{}) && cur.floor.Fence == floor.Fence && cur.floor.ETag != floor.ETag {
@@ -67,25 +68,29 @@ func (t *Config) Protect(zone string, floor ZoneVersion) error {
 	}
 	t.setGuardLocked(zoneKey, zoneGuard{floor: floor})
 	if served, ok := t.Domain[zoneKey]; ok && versionOf(served).below(floor) {
-		t.evictLocked(zoneKey, "protected zone below its floor is no longer served")
+		changed = t.evictLocked(zoneKey, "protected zone below its floor is no longer served")
 	}
 	return nil
 }
 
 // Hold guards zone while its floor is not known: it stops serving the zone and
-// refuses every version until Protect supplies a floor. A floor already known
-// is kept, so the floor that Protect then supplies can only raise it.
+// refuses every version until Protect supplies a floor. The floor becomes the
+// higher of the known floor and the version served, so Protect can only raise it.
 func (t *Config) Hold(zone string) error {
 	zoneKey, err := guardKey(zone)
 	if err != nil {
 		return err
 	}
 	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	changed := false
+	defer t.unlockAndDrain(&changed)
 	g := t.guards[zoneKey]
 	g.held = true
+	if served, ok := t.Domain[zoneKey]; ok && served.Fence >= g.floor.Fence {
+		g.floor = versionOf(served)
+	}
 	t.setGuardLocked(zoneKey, g)
-	t.evictLocked(zoneKey, "held protected zone is no longer served")
+	changed = t.evictLocked(zoneKey, "held protected zone is no longer served")
 	return nil
 }
 
@@ -105,15 +110,65 @@ func (t *Config) setGuardLocked(zoneKey string, g zoneGuard) {
 	t.guards[zoneKey] = g
 }
 
-// evictLocked stops serving zoneKey. The caller holds the write lock.
-func (t *Config) evictLocked(zoneKey, msg string) {
+// evictLocked stops serving zoneKey and reports whether it was served. The
+// caller holds the write lock.
+func (t *Config) evictLocked(zoneKey, msg string) bool {
 	served, ok := t.Domain[zoneKey]
 	if !ok {
-		return
+		return false
 	}
 	t.dropZoneRecords(zoneKey, served.RecordRef)
 	delete(t.Domain, zoneKey)
 	slog.Warn(msg, "zone", zoneKey, "served", versionOf(served))
+	return true
+}
+
+// unlockAndDrain releases the write lock. When a protected zone changed, it
+// then waits for every send that checked the old version to finish.
+func (t *Config) unlockAndDrain(changed *bool) {
+	t.Mu.Unlock()
+	if *changed {
+		t.sendMu.Lock()
+		t.sendMu.Unlock() //nolint:staticcheck // an empty section waits for the readers
+	}
+}
+
+// Fence names the version of a protected zone that a reply was built from.
+type Fence struct {
+	Zone    string
+	Version ZoneVersion
+}
+
+// fenceLocked is the fence for records of zone, or nil when zone is not
+// protected. The caller holds the lock.
+func (t *Config) fenceLocked(zone string) *Fence {
+	if _, ok := t.guards[zone]; !ok {
+		return nil
+	}
+	return &Fence{Zone: zone, Version: versionOf(t.Domain[zone])}
+}
+
+// Send calls write when every fence still names the served version, and
+// reports whether it did. A change to a fenced zone returns only after a
+// write already started here has finished. With no fence, write runs at once.
+func (t *Config) Send(fences []Fence, write func()) bool {
+	if len(fences) == 0 {
+		write()
+		return true
+	}
+	t.sendMu.RLock()
+	defer t.sendMu.RUnlock()
+	t.Mu.RLock()
+	for _, f := range fences {
+		d, ok := t.Domain[f.Zone]
+		if !ok || versionOf(d) != f.Version {
+			t.Mu.RUnlock()
+			return false
+		}
+	}
+	t.Mu.RUnlock()
+	write()
+	return true
 }
 
 // Served returns the version of zone being served, and false when none is.
@@ -128,10 +183,20 @@ func (t *Config) Served(zone string) (ZoneVersion, bool) {
 // (zone, true, false); a protected zone with no version loaded gives held, and
 // such a name gets no answer and is not forwarded; no zone gives neither.
 func (t *Config) Resolve(name string) (zone string, auth, held bool) {
+	zone, auth, held, _ = t.ResolveFence(name)
+	return zone, auth, held
+}
+
+// ResolveFence is Resolve, and also returns the fence of the zone found when
+// that zone is protected, read in the same lock as the zone choice.
+func (t *Config) ResolveFence(name string) (zone string, auth, held bool, fence *Fence) {
 	t.Mu.RLock()
 	defer t.Mu.RUnlock()
 	zone, auth, held, _ = t.resolveLocked(name)
-	return zone, auth, held
+	if auth {
+		fence = t.fenceLocked(zone)
+	}
+	return zone, auth, held, fence
 }
 
 // Held reports whether Resolve gives held for name.
@@ -167,13 +232,14 @@ func (t *Config) resolveLocked(name string) (zone string, auth, held, guarded bo
 // Glue returns the records of name for qtype and qclass that an answer may add
 // as additional data. Under a protected zone only the records of the zone that
 // owns name count, so a held zone gives none; elsewhere every record does.
-func (t *Config) Glue(name string, qtype, qclass uint16) []Records {
+// The fence is that of the owning zone when it is protected.
+func (t *Config) Glue(name string, qtype, qclass uint16) ([]Records, *Fence) {
 	t.Mu.RLock()
 	defer t.Mu.RUnlock()
 	key := DomainLookup{Domain: CanonicalFQDN(name), Type: qtype, Class: qclass}
-	zone, _, _, guarded := t.resolveLocked(name)
+	zone, auth, _, guarded := t.resolveLocked(name)
 	if !guarded {
-		return slices.Clone(t.Records[key])
+		return slices.Clone(t.Records[key]), nil
 	}
 	var out []Records
 	for _, r := range t.Records[key] {
@@ -181,7 +247,10 @@ func (t *Config) Glue(name string, qtype, qclass uint16) []Records {
 			out = append(out, r)
 		}
 	}
-	return out
+	if !auth || len(out) == 0 {
+		return out, nil
+	}
+	return out, t.fenceLocked(zone)
 }
 
 // admitLocked reports whether cand may replace the served version of zoneKey.
@@ -214,11 +283,13 @@ func (t *Config) admitLocked(zoneKey string, cand Domain) bool {
 // candidate leaves the served version in place and returns ErrZoneRefused.
 func (t *Config) InstallZone(cand ConfigArr) (ZoneVersion, error) {
 	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	changed := false
+	defer t.unlockAndDrain(&changed)
 	zoneKey := CanonicalZone(cand.Domain.Domain)
 	if !t.admitLocked(zoneKey, cand.Domain) {
 		return versionOf(t.Domain[zoneKey]), fmt.Errorf("install zone %s %v: %w", zoneKey, versionOf(cand.Domain), ErrZoneRefused)
 	}
+	_, changed = t.guards[zoneKey]
 	t.replaceLocked(zoneKey, cand)
 	return versionOf(t.Domain[zoneKey]), nil
 }
@@ -242,7 +313,8 @@ func (t *Config) RemoveZone(zone string) (ZoneVersion, error) {
 // served version either, it is left out. fresh must not be in use elsewhere.
 func (t *Config) ReplaceAll(fresh *Config) {
 	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	changed := len(t.guards) > 0
+	defer t.unlockAndDrain(&changed)
 	for zoneKey := range t.guards {
 		cand, inFresh := fresh.Domain[zoneKey]
 		if inFresh && t.admitLocked(zoneKey, cand) {

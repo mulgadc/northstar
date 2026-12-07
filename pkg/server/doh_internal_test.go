@@ -2,6 +2,7 @@ package server
 
 import (
 	"net"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/miekg/dns"
@@ -12,7 +13,8 @@ import (
 // TestDoHResponseWriter exercises the dns.ResponseWriter adapter used to bridge
 // HTTP requests into the shared dns.Handler.
 func TestDoHResponseWriter(t *testing.T) {
-	w := &dohResponseWriter{remote: "203.0.113.4:9999"}
+	rec := httptest.NewRecorder()
+	w := &dohResponseWriter{remote: "203.0.113.4:9999", w: rec}
 
 	// RemoteAddr resolves the HTTP client address as a TCP address.
 	assert.Equal(t, "203.0.113.4:9999", w.RemoteAddr().String())
@@ -27,6 +29,9 @@ func TestDoHResponseWriter(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, len(wire), n)
 	require.NotNil(t, w.msg)
+	assert.Equal(t, wire, rec.Body.Bytes(), "the reply is written to the HTTP response at once")
+	assert.True(t, rec.Flushed, "and flushed, not left in a buffer")
+	assert.Equal(t, dohContentType, rec.Header().Get("Content-Type"))
 
 	// Write rejects malformed input.
 	_, err = w.Write([]byte{0x00})
