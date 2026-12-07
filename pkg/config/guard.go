@@ -57,8 +57,8 @@ func (g zoneGuard) refuses(d Domain) bool {
 // installed, and the zone is never removed. A served version below floor, or
 // one not read from the zone's exact key alone, stops being served, and
 // queries under the zone fail until an acceptable version is installed.
-// The floor only rises; a lower floor is ignored, and another ETag
-// at the current floor fence is an error. Protect ends a Hold.
+// The floor only rises; a lower floor is ignored, and another ETag at the floor
+// fence or the exact served fence is an error that changes nothing. Protect ends a Hold.
 func (t *Config) Protect(zone string, floor ZoneVersion) error {
 	zoneKey, err := guardKey(zone)
 	if err != nil {
@@ -70,6 +70,11 @@ func (t *Config) Protect(zone string, floor ZoneVersion) error {
 	changed := false
 	defer t.unlockAndDrain(&changed)
 
+	if served, ok := t.Domain[zoneKey]; ok && !served.alias {
+		if v := versionOf(served); v.Fence == floor.Fence && v.ETag != floor.ETag {
+			return fmt.Errorf("protect zone %s: %v conflicts with served version %v", zoneKey, floor, v)
+		}
+	}
 	g := zoneGuard{floor: floor, known: true}
 	if cur, ok := t.guards[zoneKey]; ok && cur.known {
 		if cur.floor.Fence == floor.Fence && cur.floor.ETag != floor.ETag {
