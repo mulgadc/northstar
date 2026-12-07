@@ -36,18 +36,28 @@ func (v ZoneVersion) below(floor ZoneVersion) bool {
 
 // zoneGuard is the state of one protected zone: the lowest version it may
 // serve, whether that floor is known, and whether the zone is held until a
-// known floor is supplied.
+// known floor is supplied. digest names the disk bytes of a floor taken from
+// a served zone.
 type zoneGuard struct {
-	floor ZoneVersion
-	known bool
-	held  bool
+	floor  ZoneVersion
+	known  bool
+	held   bool
+	digest string
+}
+
+// refuses reports whether d is below the floor: an older version, another ETag
+// at the floor fence, or other disk bytes than the floor's.
+func (g zoneGuard) refuses(d Domain) bool {
+	v := versionOf(d)
+	return v.below(g.floor) || (v == g.floor && g.digest != "" && d.digest != g.digest)
 }
 
 // Protect guards zone with a known floor: from now on a version below floor,
 // below the version served or at the served fence with another ETag is never
-// installed, and the zone is never removed. A served version below floor stops
-// being served, and queries under the zone fail until an acceptable version is
-// installed. The floor only rises; a lower floor is ignored, and another ETag
+// installed, and the zone is never removed. A served version below floor, or
+// one not read from the zone's exact key alone, stops being served, and
+// queries under the zone fail until an acceptable version is installed.
+// The floor only rises; a lower floor is ignored, and another ETag
 // at the current floor fence is an error. Protect ends a Hold.
 func (t *Config) Protect(zone string, floor ZoneVersion) error {
 	zoneKey, err := guardKey(zone)
@@ -60,16 +70,19 @@ func (t *Config) Protect(zone string, floor ZoneVersion) error {
 	changed := false
 	defer t.unlockAndDrain(&changed)
 
+	g := zoneGuard{floor: floor, known: true}
 	if cur, ok := t.guards[zoneKey]; ok && cur.known {
 		if cur.floor.Fence == floor.Fence && cur.floor.ETag != floor.ETag {
 			return fmt.Errorf("protect zone %s: %v conflicts with floor %v", zoneKey, floor, cur.floor)
 		}
 		if floor.Fence <= cur.floor.Fence {
-			floor = cur.floor
+			g.floor, g.digest = cur.floor, cur.digest
 		}
 	}
-	t.setGuardLocked(zoneKey, zoneGuard{floor: floor, known: true})
-	if served, ok := t.Domain[zoneKey]; ok && versionOf(served).below(floor) {
+	t.setGuardLocked(zoneKey, g)
+	if served, ok := t.Domain[zoneKey]; ok && served.alias {
+		changed = t.evictLocked(zoneKey, "protected zone not read from its exact key is no longer served")
+	} else if ok && g.refuses(served) {
 		changed = t.evictLocked(zoneKey, "protected zone below its floor is no longer served")
 	}
 	return nil
@@ -77,7 +90,8 @@ func (t *Config) Protect(zone string, floor ZoneVersion) error {
 
 // Hold guards zone while its floor is not known: it stops serving the zone and
 // refuses every version until Protect supplies a floor. The floor becomes the
-// higher of the known floor and the version served, so Protect can only raise it.
+// higher of the known floor and the version served from the exact key, so
+// Protect can only raise it.
 func (t *Config) Hold(zone string) error {
 	zoneKey, err := guardKey(zone)
 	if err != nil {
@@ -88,8 +102,8 @@ func (t *Config) Hold(zone string) error {
 	defer t.unlockAndDrain(&changed)
 	g := t.guards[zoneKey]
 	g.held = true
-	if served, ok := t.Domain[zoneKey]; ok && served.Fence >= g.floor.Fence {
-		g.floor, g.known = versionOf(served), true
+	if served, ok := t.Domain[zoneKey]; ok && !served.alias && served.Fence >= g.floor.Fence {
+		g.floor, g.known, g.digest = versionOf(served), true, served.digest
 	}
 	t.setGuardLocked(zoneKey, g)
 	changed = t.evictLocked(zoneKey, "held protected zone is no longer served")
@@ -272,16 +286,19 @@ func (t *Config) admitLocked(zoneKey string, cand Domain) bool {
 		return true
 	}
 	v := versionOf(cand)
+	if cand.alias {
+		slog.Warn("protected zone candidate not read from its exact key refused", "zone", zoneKey, "candidate", v)
+		return false
+	}
 	if g.held {
 		slog.Warn("held protected zone candidate refused", "zone", zoneKey, "candidate", v)
 		return false
 	}
-	floor := g.floor
-	if v.below(floor) {
-		slog.Warn("protected zone candidate below its floor refused", "zone", zoneKey, "candidate", v, "floor", floor)
+	if g.refuses(cand) {
+		slog.Warn("protected zone candidate below its floor refused", "zone", zoneKey, "candidate", v, "floor", g.floor)
 		return false
 	}
-	if served, ok := t.Domain[zoneKey]; ok && v.below(versionOf(served)) {
+	if served, ok := t.Domain[zoneKey]; ok && (v.below(versionOf(served)) || (v == versionOf(served) && cand.digest != served.digest)) {
 		slog.Warn("protected zone candidate below the served version refused",
 			"zone", zoneKey, "candidate", v, "served", versionOf(served))
 		return false

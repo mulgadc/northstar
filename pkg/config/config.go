@@ -4,6 +4,7 @@ package config
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -67,6 +68,12 @@ type Domain struct {
 	// synthesised one, with SOATTL as its TTL. Route 53 serves the stored SOA.
 	SOARecord string `toml:"soa_record,omitempty"`
 	SOATTL    uint32 `toml:"soa_ttl,omitempty"`
+
+	// alias is set when the zone holds a body read from a key other than its
+	// exact key, or bodies merged from more than one key.
+	alias bool
+	// digest identifies the bytes of a zone read from disk, which has no ETag.
+	digest string
 }
 
 type Defaults struct {
@@ -619,6 +626,12 @@ func (t *Config) AddZone(myconfig ConfigArr) {
 		}
 		return
 	}
+	// A second body for the zone adds its records, so the zone keeps every
+	// key it holds and is no longer the body of one exact key.
+	if old, ok := t.Domain[zoneKey]; ok {
+		myconfig.Domain.RecordRef = slices.Clone(old.RecordRef)
+		myconfig.Domain.alias = true
+	}
 	t.insertZoneRecords(zoneKey, &myconfig)
 	t.Domain[zoneKey] = myconfig.Domain
 
@@ -756,6 +769,7 @@ func ReadZone(zone_file string, lastModified time.Time, s3cfg *S3Config) (myconf
 		}
 		ApplyDefaults(&myconfig, lastModified)
 		myconfig.Domain.ETag = normaliseETag(aws.ToString(out.ETag))
+		myconfig.Domain.alias = paths[1] != zoneObjectKey(myconfig.Domain.Domain)
 	} else {
 		file, err := os.ReadFile(zone_file)
 
@@ -770,6 +784,8 @@ func ReadZone(zone_file string, lastModified time.Time, s3cfg *S3Config) (myconf
 			return myconfig, err
 		}
 		ApplyDefaults(&myconfig, lastModified)
+		myconfig.Domain.alias = filepath.Base(zone_file) != zoneObjectKey(myconfig.Domain.Domain)
+		myconfig.Domain.digest = fmt.Sprintf("%x", sha256.Sum256(file))
 	}
 
 	return myconfig, nil
