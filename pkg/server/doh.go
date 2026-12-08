@@ -95,36 +95,45 @@ func (s *Server) serveDoH(w http.ResponseWriter, r *http.Request) {
 	// UDP/TCP/DoT queries have no such wire-level context and root a new trace.
 	ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 
-	dw := &dohResponseWriter{remote: r.RemoteAddr}
+	dw := &dohResponseWriter{remote: r.RemoteAddr, w: w}
 	s.handler.ServeDNSContext(ctx, dw, req)
-	if dw.msg == nil {
-		http.Error(w, "no response", http.StatusInternalServerError)
-		return
-	}
-
-	out, err := dw.msg.Pack()
-	if err != nil {
+	switch {
+	case dw.packErr != nil:
 		http.Error(w, "failed to pack response", http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", dohContentType)
-	if _, err := w.Write(out); err != nil {
-		slog.Debug("failed to write DoH response", "error", err)
+	case dw.msg == nil:
+		http.Error(w, "no response", http.StatusInternalServerError)
 	}
 }
 
-// dohResponseWriter adapts an HTTP request to dns.ResponseWriter, capturing the
-// reply for serialization back over HTTP. RemoteAddr reports a TCP address so
-// the handler treats DoH as a stream transport (no UDP truncation).
+// dohResponseWriter adapts an HTTP request to dns.ResponseWriter. WriteMsg
+// writes and flushes the HTTP response itself, so the reply leaves inside the
+// handler's send. RemoteAddr reports a TCP address: DoH is a stream transport.
 type dohResponseWriter struct {
-	remote string
-	msg    *dns.Msg
+	remote  string
+	w       http.ResponseWriter
+	msg     *dns.Msg
+	packErr error
 }
 
 var _ dns.ResponseWriter = (*dohResponseWriter)(nil)
 
-func (d *dohResponseWriter) WriteMsg(m *dns.Msg) error { d.msg = m; return nil }
+func (d *dohResponseWriter) WriteMsg(m *dns.Msg) error {
+	out, err := m.Pack()
+	if err != nil {
+		d.packErr = err
+		return err
+	}
+	d.msg = m
+	d.w.Header().Set("Content-Type", dohContentType)
+	if _, err := d.w.Write(out); err != nil {
+		slog.Debug("failed to write DoH response", "error", err)
+		return err
+	}
+	if f, ok := d.w.(http.Flusher); ok {
+		f.Flush()
+	}
+	return nil
+}
 
 // RemoteAddr reports the HTTP client address. An unresolvable one returns an
 // address with no IP rather than loopback: the recursion policy trusts loopback
@@ -143,7 +152,9 @@ func (d *dohResponseWriter) Write(b []byte) (int, error) {
 	if err := m.Unpack(b); err != nil {
 		return 0, err
 	}
-	d.msg = m
+	if err := d.WriteMsg(m); err != nil {
+		return 0, err
+	}
 	return len(b), nil
 }
 func (d *dohResponseWriter) Transport() string   { return "doh" }

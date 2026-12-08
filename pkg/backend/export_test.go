@@ -38,3 +38,13 @@ func SetAfterOrder(u *Upstream, f func()) {
 	defer u.mu.Unlock()
 	u.afterOrder = f
 }
+
+// SetAfterResolve runs f each time a query has chosen its zone.
+func SetAfterResolve(h *Handler, f func()) {
+	h.afterResolve = f
+}
+
+// SetBeforeSend runs f each time a reply is built, before it is sent.
+func SetBeforeSend(h *Handler, f func()) {
+	h.beforeSend = f
+}

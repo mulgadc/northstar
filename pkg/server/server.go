@@ -26,8 +26,11 @@ type Server struct {
 	cfg     config.ServerConfig
 	zoneDB  *config.Config
 	handler *backend.Handler
+	listen  func(network, addr string) (net.Listener, error)
 
 	mu          sync.Mutex
+	started     bool
+	protected   map[string]bool
 	servers     []*dns.Server
 	httpServers []*http.Server
 	cancel      context.CancelFunc
@@ -59,6 +62,7 @@ func NewServer(cfg config.ServerConfig) (*Server, error) {
 		cfg:     cfg,
 		zoneDB:  zoneDB,
 		handler: backend.NewHandler(zoneDB, upstream, recursion),
+		listen:  net.Listen,
 	}, nil
 }
 
@@ -66,6 +70,10 @@ func NewServer(cfg config.ServerConfig) (*Server, error) {
 // the live zone-sync loop. It is non-blocking: listeners run in background
 // goroutines and bind errors are returned synchronously.
 func (s *Server) Start(ctx context.Context) error {
+	s.mu.Lock()
+	s.started = true
+	s.mu.Unlock()
+
 	if err := s.Reload(); err != nil {
 		return err
 	}
@@ -108,16 +116,49 @@ func (s *Server) Start(ctx context.Context) error {
 // in-memory zone database. On a source enumeration failure the existing zone DB
 // is kept untouched, so a transient S3 outage cannot wipe authoritative data.
 func (s *Server) Reload() error {
-	fresh, err := config.ReadZoneFiles(s.cfg.ZoneSource(), s.cfg.S3Pointer())
-	if err != nil {
+	if err := s.zoneDB.ReloadAll(s.cfg.ZoneSource(), s.cfg.S3Pointer()); err != nil {
 		return fmt.Errorf("reload zones: %w", err)
 	}
+	return nil
+}
 
-	s.zoneDB.Mu.Lock()
-	s.zoneDB.Records = fresh.Records
-	s.zoneDB.Domain = fresh.Domain
-	s.zoneDB.Mu.Unlock()
+// Protect guards zone with floor; see config.Config.Protect. The first Protect
+// or Hold of a zone must come before Start, so the startup load applies the
+// floor and no reply is built without the guard; later calls update it.
+func (s *Server) Protect(zone string, floor config.ZoneVersion) error {
+	return s.guard(zone, func() error { return s.zoneDB.Protect(zone, floor) })
+}
 
+// Hold stops serving zone until Protect supplies its floor; see
+// config.Config.Hold. As with Protect, the first call for a zone must come
+// before Start.
+func (s *Server) Hold(zone string) error {
+	return s.guard(zone, func() error { return s.zoneDB.Hold(zone) })
+}
+
+// guarded reports whether any zone is protected or held. Zones are registered
+// before Start, so this is fixed once listeners open.
+func (s *Server) guarded() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.protected) > 0
+}
+
+// guard runs apply for zone, and refuses a zone first guarded after Start.
+func (s *Server) guard(zone string, apply func() error) error {
+	zoneKey := config.CanonicalZone(strings.TrimSpace(zone))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started && !s.protected[zoneKey] {
+		return fmt.Errorf("protect zone %s: a zone must first be protected before Start", zoneKey)
+	}
+	if err := apply(); err != nil {
+		return err
+	}
+	if s.protected == nil {
+		s.protected = make(map[string]bool)
+	}
+	s.protected[zoneKey] = true
 	return nil
 }
 
@@ -135,26 +176,40 @@ func (s *Server) ReloadZone(zone string) error {
 // now being served: the source object's ETag, or "" for a zone read from disk.
 // A caller that wrote the zone compares it with its own write's ETag.
 func (s *Server) ReloadZoneVersion(zone string) (string, error) {
+	v, err := s.ReloadZoneServed(zone)
+	return v.ETag, err
+}
+
+// ReloadZoneServed reloads zone as ReloadZone does and returns the fence and
+// ETag served after the call, also when it fails. A body naming another zone
+// is an error; for a protected zone a refusal returns config.ErrZoneRefused.
+func (s *Server) ReloadZoneServed(zone string) (config.ZoneVersion, error) {
 	// Canonicalised because this becomes an S3 object key, and S3 keys are
 	// case-sensitive: a control-plane call naming the zone in any other case
 	// would miss the object and report a reload that never happened.
 	zone = config.CanonicalZone(strings.TrimSpace(zone))
 	if zone == "" || zone == "." {
-		return "", errors.New("reload zone: empty zone name")
+		return config.ZoneVersion{}, errors.New("reload zone: empty zone name")
 	}
 	path := s.cfg.ZoneSource() + "/" + zone + ".toml"
 	fresh, err := config.ReadZone(path, time.Now(), s.cfg.S3Pointer())
 	if errors.Is(err, config.ErrZoneNotFound) {
 		// A deleted object is withdrawn now rather than at the next poll, and
 		// the empty version tells the caller nothing is served.
-		s.zoneDB.DeleteZone(zone)
-		return "", nil
+		v, err := s.zoneDB.RemoveZone(zone)
+		if err != nil {
+			return v, fmt.Errorf("reload zone %s: %w: %w", zone, config.ErrZoneNotFound, err)
+		}
+		return v, nil
+	}
+	if err == nil && config.CanonicalZone(fresh.Domain.Domain) != zone {
+		err = fmt.Errorf("zone object %s declares zone %q", path, fresh.Domain.Domain)
 	}
 	if err != nil {
-		return "", fmt.Errorf("reload zone %s: %w", zone, err)
+		served, _ := s.zoneDB.Served(zone)
+		return served, fmt.Errorf("reload zone %s: %w", zone, err)
 	}
-	s.zoneDB.ReplaceZone(fresh)
-	return fresh.Domain.ETag, nil
+	return s.zoneDB.InstallZone(fresh)
 }
 
 // Shutdown stops the sync loop and all listeners.
@@ -191,12 +246,12 @@ func (s *Server) listenUDPTCP(addr string) error {
 	}
 	udp := &dns.Server{PacketConn: pc, Handler: &taggedHandler{inner: s.handler, transport: "udp"}}
 
-	l, err := net.Listen("tcp", addr)
+	l, err := s.listen("tcp", addr)
 	if err != nil {
 		_ = pc.Close()
 		return fmt.Errorf("bind tcp %s: %w", addr, err)
 	}
-	tcp := &dns.Server{Listener: l, Handler: &taggedHandler{inner: s.handler, transport: "tcp"}}
+	tcp := &dns.Server{Listener: streamListener(l, nil, s.guarded()), Handler: &taggedHandler{inner: s.handler, transport: "tcp"}}
 
 	s.track(udp, tcp)
 	s.serve(udp, "udp", addr)
@@ -217,10 +272,11 @@ func (s *Server) listenDoT() error {
 		return fmt.Errorf("load TLS keypair: %w", err)
 	}
 
-	l, err := tls.Listen("tcp", s.cfg.DotListen, &tls.Config{Certificates: []tls.Certificate{cert}})
+	raw, err := s.listen("tcp", s.cfg.DotListen)
 	if err != nil {
 		return fmt.Errorf("bind dot %s: %w", s.cfg.DotListen, err)
 	}
+	l := streamListener(raw, &tls.Config{Certificates: []tls.Certificate{cert}}, s.guarded())
 
 	dot := &dns.Server{Listener: l, Net: "tcp-tls", Handler: &taggedHandler{inner: s.handler, transport: "tcp-tls"}}
 	s.track(dot)

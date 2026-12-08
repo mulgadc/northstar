@@ -4,6 +4,7 @@ package config
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -31,6 +32,12 @@ type Config struct {
 	Records map[DomainLookup][]Records
 	Domain  map[string]Domain
 	Mu      sync.RWMutex
+
+	// guards holds the protected zones.
+	guards map[string]zoneGuard
+	// sendMu orders replies that read a protected zone against later changes
+	// to that zone: a send holds it shared, a change waits for it exclusively.
+	sendMu sync.RWMutex
 }
 
 type ConfigArr struct {
@@ -48,7 +55,10 @@ type Domain struct {
 	// ETag is the source object's content hash, when the zone came from S3. It is
 	// the change signal the reload poll compares: unlike Modified it does not
 	// depend on clock precision or on the object being rewritten with same bytes.
-	ETag      string
+	ETag string
+	// Fence is the writer's version number for the zone, one above the version
+	// it replaced. Zero when the writer does not fence its writes.
+	Fence     uint64 `toml:"fence,omitempty"`
 	Verified  bool
 	Active    bool
 	OwnerID   uint32
@@ -58,6 +68,12 @@ type Domain struct {
 	// synthesised one, with SOATTL as its TTL. Route 53 serves the stored SOA.
 	SOARecord string `toml:"soa_record,omitempty"`
 	SOATTL    uint32 `toml:"soa_ttl,omitempty"`
+
+	// alias is set when the zone holds a body read from a key other than its
+	// exact key, or bodies merged from more than one key.
+	alias bool
+	// digest identifies the bytes of a zone read from disk, which has no ETag.
+	digest string
 }
 
 type Defaults struct {
@@ -316,7 +332,9 @@ func (config *Config) MonitorConfig(ctx context.Context, zone_dir string, s3cfg 
 						continue
 					}
 
-					if err := checkConfigDomainMatch(event.Name, myconfig.Domain.Domain); err == nil {
+					if config.aliasOfProtected(filepath.Base(event.Name), myconfig.Domain.Domain) {
+						slog.Warn("MonitorConfig: protected zone is read only from its exact key", "name", event.Name)
+					} else if err := checkConfigDomainMatch(event.Name, myconfig.Domain.Domain); err == nil {
 						config.ReplaceZone(myconfig)
 					} else {
 						slog.Error("MonitorConfig: domain and config file mismatch", "name", event.Name, "error", err)
@@ -326,7 +344,7 @@ func (config *Config) MonitorConfig(ctx context.Context, zone_dir string, s3cfg 
 				if event.Op&fsnotify.Remove == fsnotify.Remove {
 					slog.Info("MonitorConfig: zone file removed", "name", event.Name)
 
-					domain := strings.Replace(filepath.Base(event.Name), ".toml", "", 1)
+					domain := strings.TrimSuffix(filepath.Base(event.Name), ".toml")
 					config.DeleteZone(domain)
 				}
 
@@ -385,7 +403,7 @@ func (config *Config) syncS3(ctx context.Context, svc s3.ListObjectsV2APIClient,
 			continue
 		}
 
-		domain := strings.Replace(*item.Key, ".toml", "", 1)
+		domain := strings.TrimSuffix(*item.Key, ".toml")
 		configsync[domain] = true
 
 		config.Mu.RLock()
@@ -408,6 +426,10 @@ func (config *Config) syncS3(ctx context.Context, svc s3.ListObjectsV2APIClient,
 
 		if err := checkConfigDomainMatch(*item.Key, myconfig.Domain.Domain); err != nil {
 			slog.Error("MonitorConfig: domain and config file mismatch, entry skipped", "domain", domain, "key", *item.Key, "error", err)
+			continue
+		}
+		if config.aliasOfProtected(*item.Key, myconfig.Domain.Domain) {
+			slog.Warn("MonitorConfig: protected zone is read only from its exact key", "key", *item.Key)
 			continue
 		}
 
@@ -497,6 +519,24 @@ func ApplyDefaults(config *ConfigArr, lastModified time.Time) {
 // must be non-nil; otherwise it reads from the local filesystem. A failure to
 // enumerate the source returns an error; individual bad zones are logged and skipped.
 func ReadZoneFiles(zone_dir string, s3cfg *S3Config) (*Config, error) {
+	return readZoneFiles(zone_dir, s3cfg, nil)
+}
+
+// ReloadAll reads every zone from zone_dir and swaps the database, as
+// ReadZoneFiles and ReplaceAll do. A protected zone is read only from its exact
+// canonical key, so a body stored under another spelling never mixes with it.
+func (t *Config) ReloadAll(zone_dir string, s3cfg *S3Config) error {
+	fresh, err := readZoneFiles(zone_dir, s3cfg, t.aliasOfProtected)
+	if err != nil {
+		return err
+	}
+	t.ReplaceAll(fresh)
+	return nil
+}
+
+// readZoneFiles is ReadZoneFiles. It skips each zone for which skip, when set,
+// is true of the object key and the declared domain.
+func readZoneFiles(zone_dir string, s3cfg *S3Config, skip func(key, domain string) bool) (*Config, error) {
 	slog.Info("ReadZoneFiles: reading", "dir", zone_dir)
 
 	t := &Config{}
@@ -530,7 +570,9 @@ func ReadZoneFiles(zone_dir string, s3cfg *S3Config) (*Config, error) {
 				if err == nil {
 					err = checkConfigDomainMatch(*item.Key, myconfig.Domain.Domain)
 
-					if err == nil {
+					if err == nil && skip != nil && skip(*item.Key, myconfig.Domain.Domain) {
+						slog.Warn("protected zone is read only from its exact key", "key", *item.Key)
+					} else if err == nil {
 						t.AddZone(myconfig)
 					} else {
 						slog.Error("unable to load item", "key", *item.Key, "error", err)
@@ -557,7 +599,9 @@ func ReadZoneFiles(zone_dir string, s3cfg *S3Config) (*Config, error) {
 			}
 
 			myconfig, err := ReadZone(filename, info.ModTime(), nil)
-			if err == nil {
+			if err == nil && skip != nil && skip(file.Name(), myconfig.Domain.Domain) {
+				slog.Warn("protected zone is read only from its exact key", "key", filename)
+			} else if err == nil {
 				t.AddZone(myconfig)
 			}
 		}
@@ -571,25 +615,38 @@ func ReadZoneFiles(zone_dir string, s3cfg *S3Config) (*Config, error) {
 
 func (t *Config) AddZone(myconfig ConfigArr) {
 	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	changed := false
+	defer t.unlockAndDrain(&changed)
 
 	zoneKey := CanonicalZone(myconfig.Domain.Domain)
+	if _, guarded := t.guards[zoneKey]; guarded {
+		if t.admitLocked(zoneKey, myconfig.Domain) {
+			t.replaceLocked(zoneKey, myconfig)
+			changed = true
+		}
+		return
+	}
+	// A second body for the zone adds its records, so the zone keeps every
+	// key it holds and is no longer the body of one exact key.
+	if old, ok := t.Domain[zoneKey]; ok {
+		myconfig.Domain.RecordRef = slices.Clone(old.RecordRef)
+		myconfig.Domain.alias = true
+	}
 	t.insertZoneRecords(zoneKey, &myconfig)
 	t.Domain[zoneKey] = myconfig.Domain
 
 	slog.Info("added zone to local DNS DB", "domain", myconfig.Domain.Domain)
 }
 
-// ReplaceZone atomically swaps a single zone's records and metadata in the live
-// store, leaving every other zone untouched. This is the per-zone reload path:
-// applying one changed zone must not rebuild the whole database (which may hold
-// many thousands of zones).
+// ReplaceZone atomically swaps one zone's records and metadata, leaving every
+// other zone untouched, so a per-zone reload never rebuilds the whole database.
+// A protected zone takes only a candidate its guard admits.
 func (t *Config) ReplaceZone(myconfig ConfigArr) {
-	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	_, _ = t.InstallZone(myconfig)
+}
 
-	zoneKey := CanonicalZone(myconfig.Domain.Domain)
-
+// replaceLocked swaps zoneKey for myconfig. The caller holds the write lock.
+func (t *Config) replaceLocked(zoneKey string, myconfig ConfigArr) {
 	// Drop the previous incarnation of this zone, if present.
 	if old, ok := t.Domain[zoneKey]; ok {
 		t.dropZoneRecords(zoneKey, old.RecordRef)
@@ -602,12 +659,13 @@ func (t *Config) ReplaceZone(myconfig ConfigArr) {
 	slog.Info("replaced zone in local DNS DB", "domain", myconfig.Domain.Domain, "records", len(myconfig.Records))
 }
 
+// DeleteZone stops serving domain. A protected zone is kept.
 func (t *Config) DeleteZone(domain string) {
-	t.Mu.Lock()
-	defer t.Mu.Unlock()
+	_, _ = t.RemoveZone(domain)
+}
 
-	zoneKey := CanonicalZone(domain)
-
+// deleteLocked removes zoneKey. The caller holds the write lock.
+func (t *Config) deleteLocked(zoneKey string) {
 	record, ok := t.Domain[zoneKey]
 	if !ok {
 		return
@@ -616,7 +674,7 @@ func (t *Config) DeleteZone(domain string) {
 	t.dropZoneRecords(zoneKey, record.RecordRef)
 	delete(t.Domain, zoneKey)
 
-	slog.Info("DeleteZone: removed zone from local DNS DB", "domain", domain)
+	slog.Info("DeleteZone: removed zone from local DNS DB", "domain", zoneKey)
 }
 
 // insertZoneRecords indexes a zone's records, tagged as the zone's own. The
@@ -711,6 +769,7 @@ func ReadZone(zone_file string, lastModified time.Time, s3cfg *S3Config) (myconf
 		}
 		ApplyDefaults(&myconfig, lastModified)
 		myconfig.Domain.ETag = normaliseETag(aws.ToString(out.ETag))
+		myconfig.Domain.alias = paths[1] != zoneObjectKey(myconfig.Domain.Domain)
 	} else {
 		file, err := os.ReadFile(zone_file)
 
@@ -725,6 +784,8 @@ func ReadZone(zone_file string, lastModified time.Time, s3cfg *S3Config) (myconf
 			return myconfig, err
 		}
 		ApplyDefaults(&myconfig, lastModified)
+		myconfig.Domain.alias = filepath.Base(zone_file) != zoneObjectKey(myconfig.Domain.Domain)
+		myconfig.Domain.digest = fmt.Sprintf("%x", sha256.Sum256(file))
 	}
 
 	return myconfig, nil
@@ -756,7 +817,7 @@ func zoneChanged(item s3types.Object, loaded Domain) bool {
 // name whatever their spelling, and rejecting the file outright would take the
 // zone offline rather than serve it under a canonical key.
 func checkConfigDomainMatch(filename string, domain string) (err error) {
-	filecheck := strings.Replace(filepath.Base(filename), ".toml", "", 1)
+	filecheck := strings.TrimSuffix(filepath.Base(filename), ".toml")
 
 	if !strings.EqualFold(filecheck, domain) {
 		err = fmt.Errorf("config file %s (%s) does not match domain entry %s", filename, filecheck, domain)

@@ -23,6 +23,23 @@ type Handler struct {
 	// refuses everyone, so a Handler built without one is authoritative-only.
 	Recursion *RecursionPolicy
 	inst      *instruments
+	// afterResolve, when set, runs between the zone choice and the record reads.
+	afterResolve func()
+	// beforeSend, when set, runs between building a reply and sending it.
+	beforeSend func()
+}
+
+// maxFencedBuilds bounds how often a reply is built again because a protected
+// zone it read changed before it was sent.
+const maxFencedBuilds = 3
+
+// fencesKey carries the *[]config.Fence that serve fills for one reply.
+type fencesKey struct{}
+
+func addFence(ctx context.Context, f *config.Fence) {
+	if fs, ok := ctx.Value(fencesKey{}).(*[]config.Fence); ok && f != nil {
+		*fs = append(*fs, *f)
+	}
 }
 
 // NewHandler constructs a Handler wired for OTel metrics/traces bound to the
@@ -55,8 +72,7 @@ func (h *Handler) ServeDNSContext(ctx context.Context, w dns.ResponseWriter, r *
 
 	transport := transportFromWriter(w)
 
-	resp := h.serve(ctx, w, r)
-	writeResponse(w, resp)
+	resp := h.build(ctx, w, r)
 
 	elapsed := time.Since(start)
 	rcode := resp.Rcode
@@ -86,6 +102,27 @@ func (h *Handler) ServeDNSContext(ctx context.Context, w dns.ResponseWriter, r *
 	}
 
 	h.inst.recordQuery(ctx, countAttrs, durationAttrs, elapsed)
+}
+
+// build serves r and sends the reply. A reply that read a protected zone is
+// sent only while that zone still serves the version it read; otherwise it is
+// built again, and after maxFencedBuilds tries the client gets SERVFAIL.
+func (h *Handler) build(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) *dns.Msg {
+	for range maxFencedBuilds {
+		var fences []config.Fence
+		resp := h.serve(context.WithValue(ctx, fencesKey{}, &fences), w, r)
+		if h.beforeSend != nil {
+			h.beforeSend()
+		}
+		if h.Conf.Send(fences, func() { writeResponse(w, resp) }) {
+			return resp
+		}
+		slog.Debug("protected zone changed before the reply was sent", "fences", fences)
+	}
+	resp := new(dns.Msg)
+	resp.SetRcode(r, dns.RcodeServerFailure)
+	writeResponse(w, resp)
+	return resp
 }
 
 // serve builds the response for one query and returns the message to write.
@@ -131,8 +168,18 @@ func (h *Handler) serve(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) *
 		msg.Extra = append(msg.Extra, ednsOpt)
 	}
 
-	// Check if we are authoritative for this domain
-	zone, isAuth := h.Conf.FindZone(lookupName)
+	// One read picks the zone. A protected zone with no acceptable version
+	// loaded is not answered from an older copy, a parent zone or upstream.
+	zone, isAuth, held, fence := h.Conf.ResolveFence(lookupName)
+	addFence(ctx, fence)
+	if held {
+		slog.Debug("protected zone not loaded", "domain", domain)
+		msg.SetRcode(r, dns.RcodeServerFailure)
+		return &msg
+	}
+	if h.afterResolve != nil {
+		h.afterResolve()
+	}
 
 	records, cname := h.find(zone, isAuth, lookupName, qtype, qclass)
 	if cname != nil {
@@ -241,7 +288,7 @@ func (h *Handler) serve(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) *
 					Mx:         record.Address,
 				})
 
-				extra := h.lookupExtra(record.Address, dns.TypeA, qclass)
+				extra := h.lookupExtra(ctx, record.Address, dns.TypeA, qclass)
 				msg.Extra = append(msg.Extra, extra...)
 			}
 
@@ -252,7 +299,7 @@ func (h *Handler) serve(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) *
 					Ns:  record.Address,
 				})
 
-				extra := h.lookupExtra(record.Address, dns.TypeA, qclass)
+				extra := h.lookupExtra(ctx, record.Address, dns.TypeA, qclass)
 				msg.Extra = append(msg.Extra, extra...)
 			}
 
@@ -266,7 +313,7 @@ func (h *Handler) serve(ctx context.Context, w dns.ResponseWriter, r *dns.Msg) *
 					Target:   record.Address,
 				})
 
-				extra := h.lookupExtra(record.Address, dns.TypeA, qclass)
+				extra := h.lookupExtra(ctx, record.Address, dns.TypeA, qclass)
 				msg.Extra = append(msg.Extra, extra...)
 			}
 
@@ -380,17 +427,15 @@ func (h *Handler) answerCNAME(ctx context.Context, w dns.ResponseWriter, r *dns.
 	}
 }
 
-func (h *Handler) lookupExtra(address string, qtype uint16, qclass uint16) []dns.RR {
+func (h *Handler) lookupExtra(ctx context.Context, address string, qtype uint16, qclass uint16) []dns.RR {
 	// Canonical because address is an RDATA target straight from a zone file,
 	// so its case is whatever the operator typed, while record keys are stored
 	// canonically. A mismatch here silently drops the glue rather than failing.
 	address = config.CanonicalFQDN(address)
 
 	// Lookup A records for the given address (glue records)
-	query := config.DomainLookup{Domain: address, Type: qtype, Class: qclass}
-	h.Conf.Mu.RLock()
-	records := h.Conf.Records[query]
-	h.Conf.Mu.RUnlock()
+	records, fence := h.Conf.Glue(address, qtype, qclass)
+	addFence(ctx, fence)
 
 	var extra []dns.RR
 	for _, r := range records {

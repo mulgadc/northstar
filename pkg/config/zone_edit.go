@@ -103,6 +103,9 @@ func RenderZone(cfg ConfigArr) ([]byte, error) {
 		modified = time.Now().UTC()
 	}
 	fmt.Fprintf(&b, "modified = %s\n", modified.UTC().Format(time.RFC3339))
+	if cfg.Domain.Fence != 0 {
+		fmt.Fprintf(&b, "fence = %d\n", cfg.Domain.Fence)
+	}
 	b.WriteString("active = true\n")
 	if cfg.Domain.SOA != "" {
 		fmt.Fprintf(&b, "soa = %s\n", tomlString(cfg.Domain.SOA))
