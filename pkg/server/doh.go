@@ -37,7 +37,7 @@ func (s *Server) listenDoH() error {
 		return fmt.Errorf("load TLS keypair: %w", err)
 	}
 
-	l, err := tls.Listen("tcp", s.cfg.DohListen, &tls.Config{Certificates: []tls.Certificate{cert}})
+	l, err := tls.Listen("tcp", s.cfg.DohListen, listenerTLSConfig(cert))
 	if err != nil {
 		return fmt.Errorf("bind doh %s: %w", s.cfg.DohListen, err)
 	}

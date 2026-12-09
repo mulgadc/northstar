@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/mulgadc/bluebottle/pkg/tlsconfig"
 	"github.com/mulgadc/northstar/pkg/backend"
 	"github.com/mulgadc/northstar/pkg/config"
 )
@@ -217,7 +218,7 @@ func (s *Server) listenDoT() error {
 		return fmt.Errorf("load TLS keypair: %w", err)
 	}
 
-	l, err := tls.Listen("tcp", s.cfg.DotListen, &tls.Config{Certificates: []tls.Certificate{cert}})
+	l, err := tls.Listen("tcp", s.cfg.DotListen, listenerTLSConfig(cert))
 	if err != nil {
 		return fmt.Errorf("bind dot %s: %w", s.cfg.DotListen, err)
 	}
@@ -226,6 +227,16 @@ func (s *Server) listenDoT() error {
 	s.track(dot)
 	s.serve(dot, "tcp-tls", s.cfg.DotListen)
 	return nil
+}
+
+// listenerTLSConfig is the DoT and DoH serving config: TLS 1.3 only, with the
+// cluster-wide curve allowlist.
+func listenerTLSConfig(cert tls.Certificate) *tls.Config {
+	return &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: tlsconfig.Curves,
+	}
 }
 
 func (s *Server) track(servers ...*dns.Server) {
