@@ -1,6 +1,7 @@
 package server_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -13,11 +14,12 @@ import (
 )
 
 // tlsGuardExempt names the tls.Config literals that may omit the TLS 1.3 floor
-// and the pinned curve list, keyed by repo-relative file and enclosing function.
+// and the pinned curve list, keyed by file, enclosing function (or "package")
+// and the literal's ordinal within it, so each entry matches one literal.
 var tlsGuardExempt = map[string]string{
-	"pkg/backend/upstream.go:tlsClient":       "external upstream resolver; TLS 1.3 deferred (mulga-qvg08)",
-	"pkg/backend/upstream.go:resolveExchange": "external upstream resolver; TLS 1.3 deferred (mulga-qvg08)",
-	"pkg/config/config.go:newS3Client":        "operator-configured S3 endpoint; TLS 1.3 deferred (mulga-qvg08)",
+	"pkg/backend/upstream.go:tlsClient#1":       "external upstream resolver; TLS 1.3 deferred (mulga-qvg08)",
+	"pkg/backend/upstream.go:resolveExchange#1": "external upstream resolver; TLS 1.3 deferred (mulga-qvg08)",
+	"pkg/config/config.go:newS3Client#1":        "operator-configured S3 endpoint; TLS 1.3 deferred (mulga-qvg08)",
 }
 
 func TestTLSConfigsRequireTLS13(t *testing.T) {
@@ -43,24 +45,26 @@ func TestTLSConfigsRequireTLS13(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		ordinals := map[string]int{}
 		for _, decl := range file.Decls {
-			fn, ok := decl.(*ast.FuncDecl)
-			if !ok || fn.Body == nil {
-				continue
+			scope := "package"
+			if fn, ok := decl.(*ast.FuncDecl); ok {
+				scope = fn.Name.Name
 			}
-			key := filepath.ToSlash(rel) + ":" + fn.Name.Name
-			ast.Inspect(fn.Body, func(n ast.Node) bool {
+			ast.Inspect(decl, func(n ast.Node) bool {
 				lit, ok := n.(*ast.CompositeLit)
 				if !ok || types.ExprString(lit.Type) != "tls.Config" {
 					return true
 				}
+				ordinals[scope]++
+				key := fmt.Sprintf("%s:%s#%d", filepath.ToSlash(rel), scope, ordinals[scope])
 				if _, ok := tlsGuardExempt[key]; ok {
 					used[key] = true
 					return true
 				}
 				if field(lit, "MinVersion") != "tls.VersionTLS13" || field(lit, "CurvePreferences") != "tlsconfig.Curves" {
-					t.Errorf("%s: tls.Config in %s: set MinVersion: tls.VersionTLS13 and CurvePreferences: tlsconfig.Curves",
-						fset.Position(lit.Pos()), fn.Name.Name)
+					t.Errorf("%s: tls.Config %s: set MinVersion: tls.VersionTLS13 and CurvePreferences: tlsconfig.Curves",
+						fset.Position(lit.Pos()), key)
 				}
 				return true
 			})
