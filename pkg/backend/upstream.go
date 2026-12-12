@@ -32,6 +32,7 @@ type Upstream struct {
 	lastAllFailed time.Time
 	now           func() time.Time
 	afterOrder    func()
+	exchange      exchangeFunc
 
 	// inst is wired in by backend.NewHandler so upstream spans/metrics share
 	// the Handler's tracer/meter. A nil inst (Upstream built via NewUpstream
@@ -78,7 +79,7 @@ func NewUpstream(servers []UpstreamServer) *Upstream {
 			"ignored", addresses(servers[maxForwarders:]))
 		servers = servers[:maxForwarders]
 	}
-	u := &Upstream{now: time.Now}
+	u := &Upstream{now: time.Now, exchange: exchangeServer}
 	for _, s := range servers {
 		u.servers = append(u.servers, &upstreamHealth{UpstreamServer: s})
 	}
@@ -498,7 +499,7 @@ func (u *Upstream) Exchange(ctx context.Context, r *dns.Msg) (*dns.Msg, error) {
 			actx, acancel = context.WithTimeout(qctx, attemptBudget)
 		}
 		start := time.Now()
-		in, err := u.exchangeAndRecord(actx, "dns.upstream.exchange", exchangeServer, s.UpstreamServer, m)
+		in, err := u.exchangeAndRecord(actx, "dns.upstream.exchange", u.exchange, s.UpstreamServer, m)
 		timedOut := err != nil && actx.Err() != nil
 		acancel()
 		if ctx.Err() != nil {

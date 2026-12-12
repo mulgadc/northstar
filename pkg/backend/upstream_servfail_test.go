@@ -1,6 +1,7 @@
 package backend_test
 
 import (
+	"context"
 	"net"
 	"sync"
 	"syscall"
@@ -105,17 +106,51 @@ func (timeoutError) Error() string   { return "i/o timeout" }
 func (timeoutError) Timeout() bool   { return true }
 func (timeoutError) Temporary() bool { return true }
 
-func TestAmbiguous_SocketTimeoutIsHeldLikeAnExpiredAttempt(t *testing.T) {
+// socketTimeoutFirst makes the first forwarder fail with a socket read
+// deadline that fires well before the attempt's own context expires, and the
+// second answer with rcode.
+func socketTimeoutFirst(t *testing.T, firstErr error, rcode int) *backend.Upstream {
+	t.Helper()
+	u := backend.NewUpstream([]backend.UpstreamServer{{Address: "192.0.2.1:53"}, {Address: "192.0.2.2:53"}})
+	backend.SetExchange(u, func(ctx context.Context, addr string, m *dns.Msg) (*dns.Msg, error) {
+		if addr == "192.0.2.1:53" {
+			require.NoError(t, ctx.Err(), "the attempt context expired before the socket deadline")
+			return nil, firstErr
+		}
+		r := new(dns.Msg)
+		r.SetRcode(m, rcode)
+		r.RecursionAvailable = true
+		return r, nil
+	})
+	return u
+}
+
+func questionFor(name string) *dns.Msg {
+	m := new(dns.Msg)
+	m.SetQuestion(name, dns.TypeA)
+	return m
+}
+
+func TestExchange_SocketTimeoutIsHeldUntilAnotherForwarderAnswers(t *testing.T) {
 	sock := &net.OpError{Op: "read", Net: "udp", Err: timeoutError{}}
-	assert.True(t, backend.Ambiguous(nil, sock, false), "a socket deadline counted at once")
-	refusedConn := &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}
-	assert.False(t, backend.Ambiguous(nil, refusedConn, false), "a refused connection is the forwarder's fault")
-	servfail := new(dns.Msg)
-	servfail.Rcode = dns.RcodeServerFailure
-	assert.True(t, backend.Ambiguous(servfail, nil, false))
-	notimp := new(dns.Msg)
-	notimp.Rcode = dns.RcodeNotImplemented
-	assert.False(t, backend.Ambiguous(notimp, nil, false))
+
+	u := socketTimeoutFirst(t, sock, dns.RcodeServerFailure)
+	_, err := u.Exchange(context.Background(), questionFor("broken.example."))
+	require.Error(t, err)
+	assert.Equal(t, 0, backend.Fails(u, "192.0.2.1:53"), "a socket timeout counted when no forwarder answered")
+
+	u = socketTimeoutFirst(t, sock, dns.RcodeSuccess)
+	_, err = u.Exchange(context.Background(), questionFor("working.example."))
+	require.NoError(t, err)
+	assert.Equal(t, 1, backend.Fails(u, "192.0.2.1:53"), "a socket timeout not counted when the backup answered")
+}
+
+func TestExchange_RefusedConnectionCountsAtOnce(t *testing.T) {
+	refused := &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}
+	u := socketTimeoutFirst(t, refused, dns.RcodeServerFailure)
+	_, err := u.Exchange(context.Background(), questionFor("broken.example."))
+	require.Error(t, err)
+	assert.Equal(t, 1, backend.Fails(u, "192.0.2.1:53"), "a refused connection is the forwarder's fault")
 }
 
 // waitFor fails the test if ch does not deliver within a bound, so a
