@@ -276,12 +276,15 @@ func TestExchange_EveryUpstreamRefusedReturnsRefused(t *testing.T) {
 
 func TestExchange_LogsFailingOnceAndRecoveredOnce(t *testing.T) {
 	logs := captureLogs(t)
-	sole := startFake(t, answerRcode(dns.RcodeServerFailure))
+	// A refusal without recursion is the forwarder's fault, so it counts even
+	// with no other forwarder to compare against.
+	sole := startFake(t, answerRcode(dns.RcodeRefused))
 	u, clk := newUpstream(t, sole)
 
 	for range 3 {
-		_, err := ask(t, u, "down.example.")
-		require.Error(t, err)
+		resp, err := ask(t, u, "down.example.")
+		require.NoError(t, err)
+		require.Equal(t, dns.RcodeRefused, resp.Rcode)
 		clk.advance(time.Second)
 	}
 	sole.set(answerA)

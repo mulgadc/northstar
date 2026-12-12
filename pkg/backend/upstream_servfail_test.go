@@ -1,6 +1,8 @@
 package backend_test
 
 import (
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -94,4 +96,55 @@ func TestServeDNS_ServfailNameDoesNotReorderForwarders(t *testing.T) {
 	resp := serve("good.example.")
 	assert.Equal(t, dns.RcodeSuccess, resp.Rcode)
 	assert.Equal(t, before, backup.queries.Load(), "the guest's next name went to the backup first")
+}
+
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+func TestAmbiguous_SocketTimeoutIsHeldLikeAnExpiredAttempt(t *testing.T) {
+	sock := &net.OpError{Op: "read", Net: "udp", Err: timeoutErr{}}
+	assert.True(t, backend.Ambiguous(nil, sock, false), "a socket deadline counted at once")
+	refusedConn := &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}
+	assert.False(t, backend.Ambiguous(nil, refusedConn, false), "a refused connection is the forwarder's fault")
+	servfail := new(dns.Msg)
+	servfail.Rcode = dns.RcodeServerFailure
+	assert.True(t, backend.Ambiguous(servfail, nil, false))
+	notimp := new(dns.Msg)
+	notimp.Rcode = dns.RcodeNotImplemented
+	assert.False(t, backend.Ambiguous(notimp, nil, false))
+}
+
+// A SERVFAIL on a trial releases the trial at once; when the backup later
+// answers, the held failure must not clear a trial another lookup took.
+func TestExchange_HeldFailureKeepsAnotherLookupsTrial(t *testing.T) {
+	releaseA, releaseB := make(chan struct{}), make(chan struct{})
+	first := startFake(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		if r.Question[0].Name == "a.example." {
+			answerRcode(dns.RcodeServerFailure)(w, r)
+			return
+		}
+		hold(releaseB)(w, r)
+	})
+	backup := startFake(t, byName("a.example.", hold(releaseA)))
+	u, clk := newUpstream(t, first, backup)
+	backend.SetHealth(u, first.addr, 1, clk.now().Add(-time.Second))
+
+	doneA, doneB := make(chan error, 1), make(chan error, 1)
+	go func() { _, err := ask(t, u, "a.example."); doneA <- err }()
+	<-first.received
+	<-backup.received
+	go func() { _, err := ask(t, u, "b.example."); doneB <- err }()
+	<-first.received
+	require.True(t, backend.Trial(u, first.addr), "the second lookup did not take the trial")
+
+	close(releaseA)
+	require.NoError(t, <-doneA)
+	assert.True(t, backend.Trial(u, first.addr), "the held failure cleared the other lookup's trial")
+	assert.Equal(t, 2, backend.Fails(u, first.addr), "the backup's answer did not count the held SERVFAIL")
+
+	close(releaseB)
+	require.NoError(t, <-doneB)
 }

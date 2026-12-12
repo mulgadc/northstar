@@ -302,6 +302,30 @@ func failureReason(in *dns.Msg, err error) string {
 	return ""
 }
 
+// pendingFailure is an ambiguous failed attempt held until the query ends.
+type pendingFailure struct {
+	server *upstreamHealth
+	reason string
+}
+
+// isTimeout reports a socket deadline that expired before the attempt context.
+func isTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// ambiguous reports a failure that a broken or slow name causes as readily as
+// a broken forwarder: a timeout, or a SERVFAIL relayed by a recursive resolver.
+func ambiguous(in *dns.Msg, err error, timedOut bool) bool {
+	if timedOut || isTimeout(err) {
+		return true
+	}
+	return err == nil && in != nil && in.Rcode == dns.RcodeServerFailure
+}
+
 // order returns the forwarders to try for one query: those not in cooldown in
 // config order, then those in cooldown, lowest score first. A forwarder that
 // another query is retrying after its cooldown is left out.
@@ -414,6 +438,8 @@ func (u *Upstream) Exchange(ctx context.Context, r *dns.Msg) (*dns.Msg, error) {
 
 	var refused *dns.Msg
 	var reasons []string
+	var pendingBuf [maxForwarders]pendingFailure
+	pending := pendingBuf[:0]
 	refusals := 0
 	contacted, retaken := false, false
 	for i := 0; i < len(order); i++ {
@@ -445,11 +471,23 @@ func (u *Upstream) Exchange(ctx context.Context, r *dns.Msg) (*dns.Msg, error) {
 		}
 
 		reason := failureReason(in, err)
-		if timedOut {
+		if timedOut || isTimeout(err) {
 			reason = fmt.Sprintf("no reply within %s", time.Since(start).Round(100*time.Millisecond))
 		}
-		u.record(s, trial, reason)()
+		if reason != "" && ambiguous(in, err, timedOut) {
+			// A timeout or SERVFAIL may be the name's fault, not the forwarder's:
+			// it counts only if a later forwarder answers the same query.
+			if trial {
+				u.release(s)
+			}
+			pending = append(pending, pendingFailure{s, reason})
+		} else {
+			u.record(s, trial, reason)()
+		}
 		if reason == "" {
+			for _, p := range pending {
+				u.record(p.server, false, p.reason)()
+			}
 			return in, nil
 		}
 		reasons = append(reasons, s.Address+": "+reason)
