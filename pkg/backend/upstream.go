@@ -54,6 +54,7 @@ type upstreamHealth struct {
 	downUntil    time.Time
 	failingSince time.Time
 	trial        bool
+	answers      uint64
 }
 
 // A guest resolver waits 5 s per attempt, so a query is bounded below that.
@@ -201,7 +202,7 @@ func exchangeServer(ctx context.Context, server UpstreamServer, m *dns.Msg) (*dn
 func exchangeConn(ctx context.Context, c *dns.Client, addr string, m *dns.Msg) (*dns.Msg, error) {
 	conn, err := c.DialContext(ctx, addr)
 	if err != nil {
-		return nil, err
+		return nil, dialError{err}
 	}
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -209,6 +210,13 @@ func exchangeConn(ctx context.Context, c *dns.Client, addr string, m *dns.Msg) (
 	in, _, err := c.ExchangeWithConnContext(ctx, m, conn)
 	return in, err
 }
+
+// dialError marks a failure to connect, which is the forwarder's fault
+// whatever name was asked.
+type dialError struct{ err error }
+
+func (e dialError) Error() string { return e.err.Error() }
+func (e dialError) Unwrap() error { return e.err }
 
 type exchangeFunc func(ctx context.Context, server UpstreamServer, m *dns.Msg) (*dns.Msg, error)
 
@@ -302,10 +310,12 @@ func failureReason(in *dns.Msg, err error) string {
 	return ""
 }
 
-// pendingFailure is an ambiguous failed attempt held until the query ends.
+// pendingFailure is an ambiguous failed attempt held until the query ends;
+// answers is the forwarder's answer count when it was held.
 type pendingFailure struct {
-	server *upstreamHealth
-	reason string
+	server  *upstreamHealth
+	reason  string
+	answers uint64
 }
 
 // isTimeout reports a socket deadline that expired before the attempt context.
@@ -320,6 +330,9 @@ func isTimeout(err error) bool {
 // ambiguous reports a failure that a broken or slow name causes as readily as
 // a broken forwarder: a timeout, or a SERVFAIL relayed by a recursive resolver.
 func ambiguous(in *dns.Msg, err error, timedOut bool) bool {
+	if errors.As(err, new(dialError)) {
+		return false
+	}
 	if timedOut || isTimeout(err) {
 		return true
 	}
@@ -379,11 +392,36 @@ func (u *Upstream) claim(s *upstreamHealth, rest []*upstreamHealth) (ok, trial, 
 func (u *Upstream) record(s *upstreamHealth, trial bool, reason string) func() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	return u.recordLocked(s, trial, reason)
+}
+
+// hold ends s's trial for an ambiguous failure and returns its answer count.
+func (u *Upstream) hold(s *upstreamHealth, trial bool) uint64 {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if trial {
+		s.trial = false
+	}
+	return s.answers
+}
+
+// recordHeld applies a held failure unless the forwarder has answered since.
+func (u *Upstream) recordHeld(p pendingFailure) func() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if p.server.answers != p.answers {
+		return func() {}
+	}
+	return u.recordLocked(p.server, false, p.reason)
+}
+
+func (u *Upstream) recordLocked(s *upstreamHealth, trial bool, reason string) func() {
 	if trial {
 		s.trial = false
 	}
 	now := u.now()
 	if reason == "" {
+		s.answers++
 		if s.fails == 0 {
 			return func() {}
 		}
@@ -477,16 +515,16 @@ func (u *Upstream) Exchange(ctx context.Context, r *dns.Msg) (*dns.Msg, error) {
 		if reason != "" && ambiguous(in, err, timedOut) {
 			// A timeout or SERVFAIL may be the name's fault, not the forwarder's:
 			// it counts only if a later forwarder answers the same query.
-			if trial {
-				u.release(s)
-			}
-			pending = append(pending, pendingFailure{s, reason})
+			pending = append(pending, pendingFailure{s, reason, u.hold(s, trial)})
 		} else {
 			u.record(s, trial, reason)()
 		}
 		if reason == "" {
-			for _, p := range pending {
-				u.record(p.server, false, p.reason)()
+			// A policy REFUSED shows no forwarder could resolve the name.
+			if in.Rcode != dns.RcodeRefused {
+				for _, p := range pending {
+					u.recordHeld(p)()
+				}
 			}
 			return in, nil
 		}
