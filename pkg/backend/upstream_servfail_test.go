@@ -98,14 +98,14 @@ func TestServeDNS_ServfailNameDoesNotReorderForwarders(t *testing.T) {
 	assert.Equal(t, before, backup.queries.Load(), "the guest's next name went to the backup first")
 }
 
-type timeoutErr struct{}
+type timeoutError struct{}
 
-func (timeoutErr) Error() string   { return "i/o timeout" }
-func (timeoutErr) Timeout() bool   { return true }
-func (timeoutErr) Temporary() bool { return true }
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
 
 func TestAmbiguous_SocketTimeoutIsHeldLikeAnExpiredAttempt(t *testing.T) {
-	sock := &net.OpError{Op: "read", Net: "udp", Err: timeoutErr{}}
+	sock := &net.OpError{Op: "read", Net: "udp", Err: timeoutError{}}
 	assert.True(t, backend.Ambiguous(nil, sock, false), "a socket deadline counted at once")
 	refusedConn := &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}
 	assert.False(t, backend.Ambiguous(nil, refusedConn, false), "a refused connection is the forwarder's fault")
