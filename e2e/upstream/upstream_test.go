@@ -352,3 +352,36 @@ func TestUpstream_Live_DeadAndLameFirst(t *testing.T) {
 	guestLookup(t, n, "example.org.", 4*time.Second)
 	guestLookup(t, n, "example.com.", 500*time.Millisecond)
 }
+
+// brokenName answers SERVFAIL for one name and the A record for every other,
+// as a healthy recursive resolver does when that name's own servers fail.
+// goodQueries counts only the other names.
+func brokenName(name string, goodQueries *atomic.Int32) behaviour {
+	return func(w dns.ResponseWriter, r *dns.Msg) {
+		if r.Question[0].Name == name {
+			rcode(dns.RcodeServerFailure)(w, r)
+			return
+		}
+		goodQueries.Add(1)
+		answers(w, r)
+	}
+}
+
+// A guest crawling broken names gets SERVFAIL for each, and the healthy first
+// forwarder keeps every other name: it is not cooled or logged as failing.
+func TestUpstream_BrokenNameDoesNotCoolHealthyForwarders(t *testing.T) {
+	var firstGood, backupGood atomic.Int32
+	first := startUpstream(t, "first", brokenName("broken.example.", &firstGood))
+	backup := startUpstream(t, "backup", brokenName("broken.example.", &backupGood))
+	n := startNorthstar(t, first.addr, backup.addr)
+
+	for i := range 5 {
+		r, took, err := query(n.addr, "broken.example.", guestTimeout)
+		require.NoErrorf(t, err, "round %d: no answer after %s", i, took.Round(time.Millisecond))
+		require.Equal(t, dns.RcodeServerFailure, r.Rcode)
+		guestLookup(t, n, fmt.Sprintf("good%d.example.", i), time.Second)
+	}
+	require.EqualValues(t, 5, firstGood.Load(), "a good name was sent to the backup first")
+	require.EqualValues(t, 0, backupGood.Load(), "a good name was sent to the backup first")
+	require.NotContains(t, n.logText(), "upstream DNS server failing")
+}
