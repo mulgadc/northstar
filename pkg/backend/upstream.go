@@ -219,6 +219,13 @@ type dialError struct{ err error }
 func (e dialError) Error() string { return e.err.Error() }
 func (e dialError) Unwrap() error { return e.err }
 
+// isWriteError reports a failure to send the query, which, like a failed
+// dial, is the forwarder's fault whatever name was asked.
+func isWriteError(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "write"
+}
+
 type exchangeFunc func(ctx context.Context, server UpstreamServer, m *dns.Msg) (*dns.Msg, error)
 
 // resolveExchange is Resolve's transport: a 2 s dial and 5 s read per server,
@@ -331,7 +338,7 @@ func isTimeout(err error) bool {
 // ambiguous reports a failure that a broken or slow name causes as readily as
 // a broken forwarder: a timeout, or a SERVFAIL relayed by a recursive resolver.
 func ambiguous(in *dns.Msg, err error, timedOut bool) bool {
-	if errors.As(err, new(dialError)) {
+	if errors.As(err, new(dialError)) || isWriteError(err) {
 		return false
 	}
 	if timedOut || isTimeout(err) {

@@ -145,6 +145,14 @@ func TestExchange_SocketTimeoutIsHeldUntilAnotherForwarderAnswers(t *testing.T) 
 	assert.Equal(t, 1, backend.Fails(u, "192.0.2.1:53"), "a socket timeout not counted when the backup answered")
 }
 
+func TestExchange_WriteTimeoutCountsAtOnce(t *testing.T) {
+	write := &net.OpError{Op: "write", Net: "udp", Err: timeoutError{}}
+	u := socketTimeoutFirst(t, write, dns.RcodeServerFailure)
+	_, err := u.Exchange(context.Background(), questionFor("broken.example."))
+	require.Error(t, err)
+	assert.Equal(t, 1, backend.Fails(u, "192.0.2.1:53"), "a query that was never sent was held as the name's fault")
+}
+
 func TestExchange_RefusedConnectionCountsAtOnce(t *testing.T) {
 	refused := &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}
 	u := socketTimeoutFirst(t, refused, dns.RcodeServerFailure)
