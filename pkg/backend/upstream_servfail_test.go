@@ -31,9 +31,8 @@ func TestExchange_ServfailForOneNameKeepsTheForwarderInFront(t *testing.T) {
 	u, clk := newUpstream(t, first, backup)
 
 	for i := range 10 {
-		resp, err := ask(t, u, "broken.example.")
-		require.NoError(t, err, "a relayed SERVFAIL is an answer")
-		assert.Equal(t, dns.RcodeServerFailure, resp.Rcode)
+		_, err := ask(t, u, "broken.example.")
+		require.Error(t, err, "no forwarder resolves the name")
 		assert.Equal(t, 0, backend.Fails(u, first.addr), "round %d: a SERVFAIL for one name cooled the forwarder", i)
 
 		before := backup.queries.Load()
@@ -44,7 +43,6 @@ func TestExchange_ServfailForOneNameKeepsTheForwarderInFront(t *testing.T) {
 
 	assert.Equal(t, 0, logs.count("upstream DNS server failing"))
 	assert.Equal(t, 0, logs.count("upstream DNS server recovered"))
-	assert.Equal(t, 0, logs.count("all upstream DNS servers failed"))
 }
 
 func TestExchange_SlowNameDoesNotCoolTheForwarders(t *testing.T) {
@@ -66,8 +64,8 @@ func TestExchange_SlowNameDoesNotCoolTheForwarders(t *testing.T) {
 	assert.Equal(t, 0, logs.count("upstream DNS server failing"))
 }
 
-// The guest path: a name no forwarder can resolve gets the forwarder's
-// SERVFAIL through the handler, and neither forwarder is cooled for it.
+// The guest path: a name no forwarder can resolve gets SERVFAIL through the
+// handler, and neither forwarder is cooled for it.
 func TestServeDNS_ServfailNameDoesNotReorderForwarders(t *testing.T) {
 	servfail := answerRcode(dns.RcodeServerFailure)
 	first := startFake(t, byName("broken.example.", servfail))

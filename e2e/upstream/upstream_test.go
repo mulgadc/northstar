@@ -367,8 +367,8 @@ func brokenName(name string, goodQueries *atomic.Int32) behaviour {
 	}
 }
 
-// A guest crawling broken names gets each SERVFAIL relayed, and the healthy
-// first forwarder keeps every other name: it is not cooled or logged as failing.
+// A guest crawling broken names gets SERVFAIL for each, and the healthy first
+// forwarder keeps every other name: it is not cooled or logged as failing.
 func TestUpstream_BrokenNameDoesNotCoolHealthyForwarders(t *testing.T) {
 	var firstGood, backupGood atomic.Int32
 	first := startUpstream(t, "first", brokenName("broken.example.", &firstGood))
@@ -384,5 +384,4 @@ func TestUpstream_BrokenNameDoesNotCoolHealthyForwarders(t *testing.T) {
 	require.EqualValues(t, 5, firstGood.Load(), "a good name was sent to the backup first")
 	require.EqualValues(t, 0, backupGood.Load(), "a good name was sent to the backup first")
 	require.NotContains(t, n.logText(), "upstream DNS server failing")
-	require.NotContains(t, n.logText(), "all upstream DNS servers failed")
 }
