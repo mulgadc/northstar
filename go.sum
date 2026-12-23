@@ -49,8 +49,8 @@ github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//
 github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/miekg/dns v1.1.74 h1:L8cDl5Wp6b/17P0GWzWj1kikjJZ1iGhoqSwcxpM1Vok=
 github.com/miekg/dns v1.1.74/go.mod h1:ZUqmJcMPWPy+rZbk6jrZnjjQKlVG6rWqurbnm1tD50w=
-github.com/mulgadc/bluebottle v1.28.0 h1:32zbWGh06WzBqhohEhCRPpyltU5za8KWQzTGeB+aYR4=
-github.com/mulgadc/bluebottle v1.28.0/go.mod h1:JQs6tW1wqwCZPVDIIyR6zSMUoo0C5x/QKKBAUy0lbW0=
+github.com/mulgadc/bluebottle v1.29.0 h1:crymDBOAKdalvg9r+On4rjsoi+kWZ2SE126YWoKE/4U=
+github.com/mulgadc/bluebottle v1.29.0/go.mod h1:JQs6tW1wqwCZPVDIIyR6zSMUoo0C5x/QKKBAUy0lbW0=
 github.com/pelletier/go-toml/v2 v2.4.3 h1:GTRvJQutkOSftxIFD5xw9aepkYNuPWmVJpffdDPYVpY=
 github.com/pelletier/go-toml/v2 v2.4.3/go.mod h1:2gIqNv+qfxSVS7cM2xJQKtLSTLUE9V8t9Stt+h56mCY=
 github.com/stretchr/objx v0.5.3 h1:jmXUvGomnU1o3W/V5h2VEradbpJDwGrzugQQvL0POH4=
